@@ -6,33 +6,30 @@ import {
 } from "@tanstack/react-router";
 import {
   Activity,
-  BarChart3,
   Bell,
   Building2,
   Check,
   ChevronDown,
   ChevronRight,
-  ClipboardList,
   CloudSun,
+  Eye,
   FileBarChart,
-  GitBranch,
-  HardHat,
   LayoutDashboard,
   LogOut,
   MapPin,
   Menu,
+  Satellite,
   Search,
   Settings,
   Shield,
   ShoppingCart,
-  TrendingDown,
   User,
-  Users,
   X,
   Zap,
 } from "lucide-react";
 import { useState } from "react";
 import { ORGS, useOrg } from "../context/OrgContext";
+import { useRiskAlerts } from "../context/RiskAlertContext";
 import { AICopilot } from "./AICopilot";
 
 const NAV = [
@@ -69,28 +66,16 @@ const NAV = [
         path: "/app/delay-prediction",
       },
       {
-        id: "commercial",
-        label: "Commercial Risk",
-        icon: TrendingDown,
-        path: "/app/commercial",
-      },
-      {
-        id: "governance",
-        label: "Governance",
-        icon: Shield,
-        path: "/app/governance",
-      },
-      {
-        id: "assets",
-        label: "Asset Intelligence",
-        icon: HardHat,
-        path: "/app/assets",
-      },
-      {
         id: "live-safety-vision",
         label: "Live Safety Vision",
         icon: Activity,
         path: "/app/live-safety-vision",
+      },
+      {
+        id: "corridor-fog-glare-vision",
+        label: "Corridor Fog & Glare Vision",
+        icon: Eye,
+        path: "/app/corridor-fog-glare-vision",
       },
     ],
   },
@@ -98,29 +83,17 @@ const NAV = [
     section: "ANALYTICS",
     items: [
       {
-        id: "lifecycle",
-        label: "Project Lifecycle",
-        icon: GitBranch,
-        path: "/app/lifecycle",
+        id: "satellite-encroachment-x-ray",
+        label: "Satellite Encroachment X-Ray",
+        icon: Satellite,
+        path: "/app/satellite-encroachment-x-ray",
       },
       { id: "map", label: "National Map", icon: MapPin, path: "/app/map" },
-      {
-        id: "vendors",
-        label: "Vendor Intelligence",
-        icon: Users,
-        path: "/app/vendors",
-      },
       {
         id: "risk-hub",
         label: "Risk Hub",
         icon: Shield,
         path: "/app/risk-hub",
-      },
-      {
-        id: "audit-trail",
-        label: "Audit Trail",
-        icon: ClipboardList,
-        path: "/app/audit-trail",
       },
     ],
   },
@@ -132,12 +105,6 @@ const NAV = [
         label: "Reports",
         icon: FileBarChart,
         path: "/app/reports",
-      },
-      {
-        id: "analysis",
-        label: "Analysis",
-        icon: BarChart3,
-        path: "/app/analysis",
       },
       {
         id: "settings",
@@ -216,6 +183,7 @@ export default function AppLayout() {
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [notifications, setNotifications] = useState(NOTIFICATIONS);
   const { selectedOrg, setSelectedOrg } = useOrg();
+  const { incidents } = useRiskAlerts();
   const [orgTransition, setOrgTransition] = useState(false);
   const routerState = useRouterState();
   const currentPath = routerState.location.pathname;
@@ -224,6 +192,9 @@ export default function AppLayout() {
   );
 
   const unreadCount = notifications.filter((n) => !n.read).length;
+  const unreadRiskCount = incidents.filter(
+    (incident) => incident.unread,
+  ).length;
 
   function handleOrgChange(org: (typeof ORGS)[0]) {
     setSelectedOrg(org);
@@ -337,12 +308,30 @@ export default function AppLayout() {
                     key={item.id}
                     to={item.path}
                     data-ocid={`nav.${item.id}`}
-                    className={`flex items-center gap-3 px-3 py-2 rounded text-sm font-medium transition-smooth mb-0.5 border-l-2 ${active ? "nav-active text-primary" : "text-muted-foreground hover:text-foreground hover:bg-white/5 border-transparent"}`}
+                    className={`relative flex items-center gap-3 px-3 py-2 rounded text-sm font-medium transition-smooth mb-0.5 border-l-2 ${active ? "nav-active text-primary" : "text-muted-foreground hover:text-foreground hover:bg-white/5 border-transparent"}`}
                   >
                     <Icon size={15} className="flex-shrink-0" />
                     {sidebarOpen && (
-                      <span className="truncate">{item.label}</span>
+                      <>
+                        <span className="truncate flex-1">{item.label}</span>
+                        {item.id === "risk-hub" && unreadRiskCount > 0 && (
+                          <span
+                            className="rounded-full bg-red-500 px-1.5 py-0.5 text-[9px] font-bold text-white"
+                            aria-label={`${unreadRiskCount} unread Risk Hub incidents`}
+                          >
+                            {unreadRiskCount}
+                          </span>
+                        )}
+                      </>
                     )}
+                    {!sidebarOpen &&
+                      item.id === "risk-hub" &&
+                      unreadRiskCount > 0 && (
+                        <span
+                          className="absolute right-2 top-1 h-2 w-2 rounded-full bg-red-500"
+                          aria-label={`${unreadRiskCount} unread Risk Hub incidents`}
+                        />
+                      )}
                   </Link>
                 );
               })}

@@ -10,10 +10,10 @@ import {
   Clock,
   Download,
   FileText,
+  MapPin,
   Settings,
   Shield,
   TrendingDown,
-  TrendingUp,
   Zap,
 } from "lucide-react";
 import { useState } from "react";
@@ -33,6 +33,7 @@ import {
   YAxis,
 } from "recharts";
 import { useOrg } from "../context/OrgContext";
+import { useRiskAlerts } from "../context/RiskAlertContext";
 import {
   COST_OVERRUN_TREND,
   DELAY_CAUSES,
@@ -180,12 +181,14 @@ function SectionHeader({
 export default function DashboardPage() {
   const navigate = useNavigate();
   const { selectedOrg } = useOrg();
+  const { incidents } = useRiskAlerts();
   const orgData = getOrgData(selectedOrg.key);
   const { kpis, alerts, tenders, stateHeatmap, aiInsights } = orgData;
 
   const [alertFilter, setAlertFilter] = useState<
     "All" | "Critical" | "High" | "Medium"
   >("All");
+  const [capabilitiesOpen, setCapabilitiesOpen] = useState(true);
 
   function downloadDashboardSummary() {
     const now = new Date().toISOString().split("T")[0];
@@ -235,6 +238,178 @@ FY2023-24,33.8 km/day
     if (alertFilter === "All") return true;
     return a.severity === alertFilter.toLowerCase();
   });
+
+  const corridorSpend = orgData.projects.slice(0, 4).map((project) => {
+    const budget = Number.parseFloat(project.value.replace(/[^\d.]/g, ""));
+    return {
+      corridor: project.name.split(" ").slice(0, 2).join(" "),
+      budget,
+      actualSpendEstimate: Math.round((budget * project.progress) / 100),
+      overrunRisk: Math.min(96, 15 + project.delay * 0.45),
+    };
+  });
+  const healthTotal = Math.max(kpis.totalProjects, 1);
+  const delayedCount = Math.min(healthTotal, kpis.delayedProjects);
+  const onTrackCount = Math.min(
+    healthTotal - delayedCount,
+    Math.round((kpis.onTrackPct / 100) * healthTotal),
+  );
+  const healthSegments = [
+    {
+      name: "On Track",
+      value: onTrackCount,
+      color: "#00E676",
+    },
+    {
+      name: "At Risk",
+      value: healthTotal - delayedCount - onTrackCount,
+      color: "#FFB300",
+    },
+    {
+      name: "Delayed",
+      value: delayedCount,
+      color: "#FF6D00",
+    },
+  ];
+  const riskTrend = [
+    { day: "Mon", structural: 82, operational: 73 },
+    { day: "Tue", structural: 78, operational: 70 },
+    { day: "Wed", structural: 74, operational: 68 },
+    { day: "Thu", structural: 63, operational: 59 },
+    { day: "Fri", structural: 58, operational: 53 },
+    { day: "Sat", structural: 49, operational: 46 },
+    { day: "Sun", structural: 42, operational: 39 },
+  ];
+  const procurementAlert = alerts.find(
+    (alert) =>
+      alert.module.toLowerCase().includes("procurement") &&
+      (alert.severity === "critical" || alert.severity === "high"),
+  );
+  const delayAlert = alerts.find(
+    (alert) =>
+      (alert.module.toLowerCase().includes("execution") ||
+        /delay|milestone|weather|slippage/i.test(alert.desc)) &&
+      (alert.severity === "critical" || alert.severity === "high"),
+  );
+  const liveRiskFeed = [
+    ...incidents.slice(0, 3).map((incident) => {
+      const message =
+        incident.kind === "satellite-encroachment"
+          ? `${incident.corridor} · ${incident.drainageFlowBlockedPct}% drain flow blocked`
+          : incident.kind === "fog-glare"
+            ? `${incident.gantry} · visibility ${incident.visibilityMeters}m · VMS ${incident.vmsWarning}`
+            : `${incident.project} · ${incident.measuredShiftMm.toFixed(1)} mm shift detected`;
+      return {
+        id: incident.id,
+        source:
+          incident.kind === "satellite-encroachment"
+            ? "Satellite Encroachment X-Ray"
+            : incident.kind === "fog-glare"
+              ? "Corridor Fog & Glare Vision"
+              : "Live Safety Vision",
+        message,
+        time: new Date(incident.timestamp).toLocaleTimeString("en-IN", {
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        severity: "critical" as const,
+        to: "/app/risk-hub" as const,
+      };
+    }),
+    ...(delayAlert
+      ? [
+          {
+            id: `delay-${delayAlert.id}`,
+            source: "Delay Prediction",
+            message: delayAlert.desc,
+            time: delayAlert.time,
+            severity: delayAlert.severity,
+            to: "/app/delay-prediction" as const,
+          },
+        ]
+      : []),
+    ...(procurementAlert
+      ? [
+          {
+            id: `procurement-${procurementAlert.id}`,
+            source: "Procurement",
+            message: procurementAlert.desc,
+            time: procurementAlert.time,
+            severity: procurementAlert.severity,
+            to: "/app/procurement" as const,
+          },
+        ]
+      : []),
+  ];
+  const highRiskTenderCount = tenders.filter(
+    (tender) => tender.risk === "CRITICAL" || tender.risk === "HIGH",
+  ).length;
+  const liveSafetyCount = incidents.filter(
+    (incident) =>
+      incident.kind === undefined || incident.kind === "live-safety",
+  ).length;
+  const meanAssetHealth = orgData.assets.length
+    ? Math.round(
+        orgData.assets.reduce((total, asset) => total + asset.health, 0) /
+          orgData.assets.length,
+      )
+    : 0;
+  const capabilityCards = [
+    {
+      icon: Activity,
+      title: "Live Safety Vision",
+      problem: "Structural movement can go unnoticed between site inspections.",
+      engine:
+        "Sub-pixel optical micro-shift and structural-collapse early-warning radar using standard site cameras.",
+      metric: `${liveSafetyCount} incident${liveSafetyCount === 1 ? "" : "s"} shared · shift tracked in mm`,
+      status: "LIVE",
+      color: "#FF6B6B",
+    },
+    {
+      icon: FileText,
+      title: "Procurement & Tender Intelligence",
+      problem:
+        "Tender clauses, BOQ anomalies, and legal red flags are hard to review at scale.",
+      engine:
+        "Automated PDF tender-clause extraction, BOQ anomaly detection, and legal red-flag scoring.",
+      metric: `${tenders.length} tenders tracked · ${highRiskTenderCount} high-risk flags`,
+      status: "LIVE",
+      color: "#00D4FF",
+    },
+    {
+      icon: Clock,
+      title: "Multi-Factor Delay Prediction",
+      problem:
+        "Weather, supply, and workforce slippage compound before milestones move.",
+      engine:
+        "Live Open-Meteo forecasts with supply-chain and workforce slippage simulation and selectable mitigation plans.",
+      metric: `${kpis.delayedProjects.toLocaleString("en-IN")} delayed projects tracked`,
+      status: "MONITORING",
+      color: "#FFB300",
+    },
+    {
+      icon: Building2,
+      title: "Execution Intelligence & Asset Monitoring",
+      problem:
+        "Milestone slippage, contractor accountability, and machinery use lack one view.",
+      engine:
+        "Real-time milestone tracking, contractor accountability, and heavy-machinery utilization.",
+      metric: `${kpis.onTrackPct}% on track · ${meanAssetHealth}% average asset health`,
+      status: "LIVE",
+      color: "#00E676",
+    },
+    {
+      icon: MapPin,
+      title: "National Geospatial Map & Centralized Risk Hub",
+      problem:
+        "Distributed corridor risks need consistent visibility and escalation.",
+      engine:
+        "Pan-India corridor visibility with automated incident escalation and contractor-hold enforcement.",
+      metric: `${stateHeatmap.length} regions monitored · ${incidents.filter((incident) => incident.status !== "resolved").length} open incidents`,
+      status: "LIVE",
+      color: "#C084FC",
+    },
+  ];
 
   const KPI_CARDS = [
     {
@@ -313,7 +488,7 @@ FY2023-24,33.8 km/day
             <span className="text-primary">Command Center</span>
           </nav>
           <h1 className="font-display font-bold text-2xl text-foreground tracking-tight">
-            AI Command Center
+            AI Infrastructure Command Center
           </h1>
           <p className="text-muted-foreground text-sm mt-0.5">
             <span className="text-primary font-semibold">
@@ -399,7 +574,7 @@ FY2023-24,33.8 km/day
           {
             label: "View Alerts",
             icon: AlertTriangle,
-            to: "/app/governance",
+            to: "/app/risk-hub",
             ocid: "dashboard.quick_actions.view_alerts",
           },
         ].map(({ label, icon: Icon, to, ocid }) => (
@@ -414,7 +589,7 @@ FY2023-24,33.8 km/day
                   | "/app/execution"
                   | "/app/procurement"
                   | "/app/reports"
-                  | "/app/governance",
+                  | "/app/risk-hub",
               })
             }
           >
@@ -691,7 +866,7 @@ FY2023-24,33.8 km/day
             <button
               type="button"
               className="btn-secondary w-full text-xs py-1.5"
-              onClick={() => navigate({ to: "/app/governance" })}
+              onClick={() => navigate({ to: "/app/risk-hub" })}
               data-ocid="dashboard.alerts.view_all_button"
             >
               View All Alerts
@@ -955,6 +1130,303 @@ FY2023-24,33.8 km/day
         </div>
       </div>
 
+      {/* ── Executive Analytics ─────────────────────────────────────────── */}
+      <section className="space-y-4" data-ocid="dashboard.executive_analytics">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-bold text-foreground">
+              Executive Intelligence
+            </h2>
+            <p className="mt-0.5 text-[10px] text-muted-foreground">
+              Corridor spend, intervention impact, and portfolio health
+            </p>
+          </div>
+          <span className="flex items-center gap-2 text-[10px] font-semibold text-emerald-300">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+            LIVE PORTFOLIO SIGNALS
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2 2xl:grid-cols-3">
+          <div className="glass-card overflow-hidden">
+            <SectionHeader
+              icon={BarChart3}
+              title="Budget Allocation vs. Actual Spend & Cost Overrun Risk"
+            />
+            <div className="px-2 pt-3">
+              <ResponsiveContainer width="100%" height={230}>
+                <BarChart data={corridorSpend} margin={{ left: 0, right: 12 }}>
+                  <CartesianGrid
+                    strokeDasharray="3 3"
+                    stroke="rgba(255,255,255,0.05)"
+                    vertical={false}
+                  />
+                  <XAxis
+                    dataKey="corridor"
+                    tick={{ fill: "rgba(176,190,197,0.65)", fontSize: 9 }}
+                    axisLine={{ stroke: "rgba(255,255,255,0.08)" }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    yAxisId="spend"
+                    tick={{ fill: "rgba(176,190,197,0.55)", fontSize: 9 }}
+                    axisLine={false}
+                    tickLine={false}
+                    width={38}
+                    tickFormatter={(value: number) => `₹${value / 1000}k`}
+                  />
+                  <YAxis
+                    yAxisId="risk"
+                    orientation="right"
+                    domain={[0, 100]}
+                    tick={{ fill: "rgba(255,179,0,0.65)", fontSize: 9 }}
+                    axisLine={false}
+                    tickLine={false}
+                    width={28}
+                    tickFormatter={(value: number) => `${value}%`}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      background: "rgba(8,11,15,0.97)",
+                      border: "1px solid rgba(0,212,255,0.25)",
+                      borderRadius: 6,
+                      fontSize: 11,
+                    }}
+                    formatter={(value, name) => [
+                      name === "Cost overrun risk"
+                        ? `${value}%`
+                        : `₹${Number(value).toLocaleString("en-IN")} Cr`,
+                      name,
+                    ]}
+                  />
+                  <Legend wrapperStyle={{ fontSize: 9, color: "#9CA3AF" }} />
+                  <Bar
+                    yAxisId="spend"
+                    dataKey="budget"
+                    name="Budget allocation"
+                    fill="#155E75"
+                    radius={[3, 3, 0, 0]}
+                  />
+                  <Bar
+                    yAxisId="spend"
+                    dataKey="actualSpendEstimate"
+                    name="Actual spend estimate"
+                    fill="#00D4FF"
+                    radius={[3, 3, 0, 0]}
+                  />
+                  <Line
+                    yAxisId="risk"
+                    dataKey="overrunRisk"
+                    name="Cost overrun risk"
+                    type="monotone"
+                    stroke="#FFB300"
+                    strokeWidth={2}
+                    dot={{ r: 3, fill: "#FFB300" }}
+                  />
+                </BarChart>
+              </ResponsiveContainer>
+              <p className="px-3 pb-3 text-[9px] text-muted-foreground">
+                Spend estimate is progress-weighted against each project value;
+                overrun risk reflects reported delay days.
+              </p>
+            </div>
+          </div>
+
+          <div className="glass-card overflow-hidden">
+            <SectionHeader
+              icon={TrendingDown}
+              title="Live Structural & Operational Risk Trend"
+              badge={
+                <span className="rounded bg-emerald-500/10 px-2 py-0.5 text-[9px] font-bold text-emerald-300">
+                  7 DAYS
+                </span>
+              }
+            />
+            <div className="px-2 pt-3">
+              <ResponsiveContainer width="100%" height={230}>
+                <LineChart data={riskTrend} margin={{ left: -12, right: 12 }}>
+                  <CartesianGrid
+                    strokeDasharray="3 3"
+                    stroke="rgba(255,255,255,0.05)"
+                    vertical={false}
+                  />
+                  <XAxis
+                    dataKey="day"
+                    tick={{ fill: "rgba(176,190,197,0.65)", fontSize: 9 }}
+                    axisLine={{ stroke: "rgba(255,255,255,0.08)" }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    domain={[0, 100]}
+                    tick={{ fill: "rgba(176,190,197,0.55)", fontSize: 9 }}
+                    axisLine={false}
+                    tickLine={false}
+                    width={30}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      background: "rgba(8,11,15,0.97)",
+                      border: "1px solid rgba(0,212,255,0.25)",
+                      borderRadius: 6,
+                      fontSize: 11,
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: 9, color: "#9CA3AF" }} />
+                  <Line
+                    type="monotone"
+                    dataKey="structural"
+                    name="Structural risk"
+                    stroke="#FF6B6B"
+                    strokeWidth={2}
+                    dot={{ r: 3 }}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="operational"
+                    name="Operational risk"
+                    stroke="#00D4FF"
+                    strokeWidth={2}
+                    dot={{ r: 3 }}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+              <p className="px-3 pb-3 text-[9px] text-muted-foreground">
+                Risk index eased after AI intervention on Thursday.
+              </p>
+            </div>
+          </div>
+
+          <div className="glass-card overflow-hidden">
+            <SectionHeader
+              icon={Activity}
+              title="Project Health & Completion Velocity"
+            />
+            <div className="flex items-center justify-center gap-4 px-3 py-3">
+              <div className="relative h-48 w-48 shrink-0">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={healthSegments}
+                      dataKey="value"
+                      nameKey="name"
+                      innerRadius={56}
+                      outerRadius={78}
+                      paddingAngle={3}
+                      stroke="none"
+                    >
+                      {healthSegments.map((segment) => (
+                        <Cell key={segment.name} fill={segment.color} />
+                      ))}
+                    </Pie>
+                    <Tooltip
+                      contentStyle={{
+                        background: "rgba(8,11,15,0.97)",
+                        border: "1px solid rgba(0,212,255,0.25)",
+                        borderRadius: 6,
+                        fontSize: 11,
+                      }}
+                    />
+                  </PieChart>
+                </ResponsiveContainer>
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+                  <span className="font-mono text-xl font-bold text-white">
+                    {kpis.onTrackPct}%
+                  </span>
+                  <span className="text-[9px] text-muted-foreground">
+                    ON TRACK
+                  </span>
+                </div>
+              </div>
+              <div className="space-y-3">
+                {healthSegments.map((segment) => (
+                  <div key={segment.name}>
+                    <div className="flex items-center gap-2 text-[10px]">
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ background: segment.color }}
+                      />
+                      <span className="text-muted-foreground">
+                        {segment.name}
+                      </span>
+                    </div>
+                    <p
+                      className="ml-4 font-mono text-sm font-bold"
+                      style={{ color: segment.color }}
+                    >
+                      {segment.value.toLocaleString("en-IN")} projects
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div
+          className="glass-card overflow-hidden"
+          data-ocid="dashboard.live_risk_feed"
+        >
+          <SectionHeader
+            icon={AlertCircle}
+            title="Live Risk Feed"
+            badge={
+              <span className="rounded bg-red-500/10 px-2 py-0.5 text-[9px] font-bold text-red-300">
+                {liveRiskFeed.length} SIGNALS
+              </span>
+            }
+            action={{
+              label: "Open Risk Hub",
+              onClick: () => navigate({ to: "/app/risk-hub" }),
+            }}
+            actionOcid="dashboard.live_risk_feed.open_risk_hub"
+          />
+          {liveRiskFeed.length === 0 ? (
+            <p className="px-4 py-8 text-center text-xs text-muted-foreground">
+              No incoming critical alerts from Live Safety Vision, Delay
+              Prediction, or Procurement.
+            </p>
+          ) : (
+            <div className="grid divide-y divide-border/20 md:grid-cols-2 md:divide-x md:divide-y-0 xl:grid-cols-3">
+              {liveRiskFeed.map((signal, index) => (
+                <button
+                  key={signal.id}
+                  type="button"
+                  onClick={() => navigate({ to: signal.to })}
+                  className="flex min-w-0 items-start gap-3 px-4 py-3 text-left transition-smooth hover:bg-white/5"
+                  data-ocid={`dashboard.live_risk_feed.item.${index + 1}`}
+                >
+                  <span
+                    className="mt-1.5 h-2 w-2 shrink-0 rounded-full"
+                    style={{
+                      background: alertDotColor(signal.severity),
+                      boxShadow: `0 0 6px ${alertDotColor(signal.severity)}80`,
+                    }}
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold text-primary">
+                        {signal.source}
+                      </span>
+                      <span className="text-[9px] text-muted-foreground">
+                        {signal.time}
+                      </span>
+                    </span>
+                    <span className="mt-1 block line-clamp-2 text-xs text-foreground">
+                      {signal.message}
+                    </span>
+                    <span
+                      className={`${alertBadgeClass(signal.severity)} mt-2 inline-block`}
+                    >
+                      {signal.severity}
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* ── ROW 4 — Tender Pipeline + AI Insights ─────────────────────────── */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
         {/* Tender Pipeline */}
@@ -1120,9 +1592,9 @@ FY2023-24,33.8 km/day
                           to: insight.module as
                             | "/app/procurement"
                             | "/app/execution"
-                            | "/app/commercial"
-                            | "/app/governance"
-                            | "/app/assets",
+                            | "/app/risk-hub"
+                            | "/app/reports"
+                            | "/app/corridor-fog-glare-vision",
                         })
                       }
                       data-ocid={`dashboard.insight.analyze_button.${i + 1}`}
@@ -1137,6 +1609,102 @@ FY2023-24,33.8 km/day
           </div>
         </div>
       </div>
+
+      <section
+        className="glass-card overflow-hidden"
+        data-ocid="dashboard.capabilities"
+      >
+        <div className="flex items-center justify-between gap-4 border-b border-border/30 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Brain size={15} className="text-primary" />
+            <div>
+              <h2 className="text-sm font-semibold text-foreground">
+                InfraOS Core Capabilities
+              </h2>
+              <p className="mt-0.5 text-[9px] text-muted-foreground">
+                Active modules · problem solved · AI engine · measured impact ·
+                status
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="flex items-center gap-1 text-xs font-semibold text-primary hover:text-primary/80"
+            onClick={() => setCapabilitiesOpen((open) => !open)}
+            aria-expanded={capabilitiesOpen}
+            data-ocid="dashboard.capabilities.toggle"
+          >
+            {capabilitiesOpen ? "Hide capabilities" : "System capabilities"}
+            <ChevronRight
+              size={13}
+              className={`transition-transform ${capabilitiesOpen ? "rotate-90" : ""}`}
+            />
+          </button>
+        </div>
+        {capabilitiesOpen && (
+          <div className="grid gap-3 p-4 md:grid-cols-2 2xl:grid-cols-3">
+            {capabilityCards.map((capability, index) => {
+              const Icon = capability.icon;
+              return (
+                <article
+                  key={capability.title}
+                  className="rounded-lg border border-white/5 bg-black/20 p-4"
+                  data-ocid={`dashboard.capabilities.item.${index + 1}`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Icon
+                        size={15}
+                        style={{ color: capability.color }}
+                        className="shrink-0"
+                      />
+                      <h3 className="text-xs font-bold text-foreground">
+                        {capability.title}
+                      </h3>
+                    </div>
+                    <span
+                      className="shrink-0 rounded px-2 py-0.5 text-[8px] font-bold tracking-wider"
+                      style={{
+                        background: `${capability.color}18`,
+                        color: capability.color,
+                        border: `1px solid ${capability.color}35`,
+                      }}
+                    >
+                      {capability.status}
+                    </span>
+                  </div>
+                  <dl className="mt-3 space-y-2.5">
+                    <div>
+                      <dt className="text-[8px] font-bold uppercase tracking-widest text-muted-foreground">
+                        Problem Solved
+                      </dt>
+                      <dd className="mt-0.5 text-[10px] leading-relaxed text-gray-300">
+                        {capability.problem}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[8px] font-bold uppercase tracking-widest text-muted-foreground">
+                        AI Engine Used
+                      </dt>
+                      <dd className="mt-0.5 text-[10px] leading-relaxed text-gray-300">
+                        {capability.engine}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[8px] font-bold uppercase tracking-widest text-muted-foreground">
+                        Real-World Impact Metric
+                      </dt>
+                      <dd className="mt-0.5 font-mono text-[10px] font-semibold text-primary">
+                        {capability.metric}
+                      </dd>
+                    </div>
+                  </dl>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

@@ -92,7 +92,7 @@ const USERS: AppUser[] = [
     role: "Asset Manager",
     email: "meera.iyer@nhai.gov.in",
     status: "Active",
-    access: "Asset Intelligence",
+    access: "Corridor Fog & Glare Vision",
     initials: "MI",
   },
 ];

@@ -12,7 +12,7 @@ import {
   TrendingUp,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   CartesianGrid,
   Cell,
@@ -26,6 +26,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { useRiskAlerts } from "../context/RiskAlertContext";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 interface RiskProject {
@@ -437,8 +438,15 @@ function exportRiskSnapshot() {
 // ── Main Component ─────────────────────────────────────────────────────────────
 export default function RiskHubPage() {
   const navigate = useNavigate();
+  const { incidents, markIncidentsRead, updateIncidentStatus } =
+    useRiskAlerts();
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [detailProject, setDetailProject] = useState<RiskProject | null>(null);
+  const [snapshotPreview, setSnapshotPreview] = useState<string | null>(null);
+
+  useEffect(() => {
+    markIncidentsRead();
+  }, [markIncidentsRead]);
 
   const critical = RISK_PROJECTS.filter((p) => p.overall > 75).length;
   const high = RISK_PROJECTS.filter(
@@ -551,6 +559,162 @@ export default function RiskHubPage() {
           Export Risk Snapshot
         </button>
       </div>
+
+      {incidents.length > 0 && (
+        <section
+          className="space-y-3"
+          data-ocid="riskhub.live_incidents"
+          aria-label="Live Risk Hub incidents"
+        >
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold uppercase tracking-wider text-red-300">
+              Live Field Incidents · Critical Priority
+            </h2>
+            <span className="text-[10px] text-gray-500">
+              Shared live feed · {incidents.length} incident
+              {incidents.length === 1 ? "" : "s"}
+            </span>
+          </div>
+          {incidents.map((incident, index) => (
+            <article
+              key={incident.id}
+              className="grid gap-4 rounded-xl p-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center"
+              style={{
+                background:
+                  incident.status === "resolved"
+                    ? "rgba(255,255,255,0.025)"
+                    : "rgba(255,61,0,0.07)",
+                border: `1px solid ${incident.status === "resolved" ? "rgba(255,255,255,0.08)" : "rgba(255,61,0,0.25)"}`,
+              }}
+              data-ocid={`riskhub.live_incident.item.${index + 1}`}
+            >
+              <div className="flex min-w-0 items-start gap-3">
+                {(incident.kind === undefined ||
+                  incident.kind === "live-safety") &&
+                incident.snapshot ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      incident.snapshot && setSnapshotPreview(incident.snapshot)
+                    }
+                    className="h-16 w-24 shrink-0 overflow-hidden rounded border border-white/10"
+                    aria-label="Inspect captured evidence snapshot"
+                  >
+                    <img
+                      src={incident.snapshot}
+                      alt="Captured Live Safety Vision evidence"
+                      className="h-full w-full object-cover"
+                    />
+                  </button>
+                ) : (
+                  <div className="flex h-16 w-24 shrink-0 items-center justify-center rounded border border-white/10 bg-black/20 text-[9px] text-gray-500">
+                    {incident.kind === "satellite-encroachment"
+                      ? "Map scan record"
+                      : incident.kind === "fog-glare"
+                        ? "Visibility alert"
+                        : "No snapshot"}
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="badge-critical">
+                      CRITICAL · {incident.severityScore}/100
+                    </span>
+                    <span
+                      className="rounded px-2 py-0.5 text-[9px] font-bold uppercase"
+                      style={{
+                        background:
+                          incident.status === "resolved"
+                            ? "rgba(0,230,118,0.1)"
+                            : incident.status === "held"
+                              ? "rgba(255,179,0,0.12)"
+                              : "rgba(255,255,255,0.06)",
+                        color:
+                          incident.status === "resolved"
+                            ? "#00E676"
+                            : incident.status === "held"
+                              ? "#FFB300"
+                              : "#D1D5DB",
+                      }}
+                    >
+                      {incident.status === "held"
+                        ? "CONTRACTOR HOLD"
+                        : incident.status}
+                    </span>
+                    {incident.unread && (
+                      <span className="rounded bg-red-500 px-1.5 py-0.5 text-[9px] font-bold text-white">
+                        NEW
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-2 text-xs font-semibold text-white">
+                    {incident.kind === "satellite-encroachment"
+                      ? incident.corridor
+                      : incident.kind === "fog-glare"
+                        ? incident.corridor
+                        : incident.project}
+                  </p>
+                  <p className="mt-1 text-[10px] text-gray-400">
+                    {new Date(incident.timestamp).toLocaleString("en-IN")} ·{" "}
+                    {incident.kind === "satellite-encroachment"
+                      ? "Satellite Encroachment X-Ray"
+                      : incident.kind === "fog-glare"
+                        ? `${incident.gantry} · ${incident.source}`
+                        : incident.source === "simulation"
+                          ? "Simulated event"
+                          : "Webcam alert"}
+                  </p>
+                  <p className="mt-1 font-mono text-[10px] text-red-200">
+                    {incident.kind === "satellite-encroachment"
+                      ? `Encroached area: ${incident.encroachedAreaSqm.toLocaleString("en-IN")} sq.m · drain flow blocked: ${incident.drainageFlowBlockedPct}%`
+                      : incident.kind === "fog-glare"
+                        ? `Visibility at alert: ${incident.visibilityMeters}m · VMS ${incident.vmsWarning}`
+                        : `Measured micro-shift: ${incident.measuredShiftMm.toFixed(1)} mm`}
+                  </p>
+                  {incident.kind === "satellite-encroachment" && (
+                    <p className="mt-1 text-[10px] text-amber-200">
+                      Flood risk {incident.floodRisk} · estimated municipal fine{" "}
+                      {incident.estimatedFine}
+                    </p>
+                  )}
+                  {incident.kind === "fog-glare" && (
+                    <p className="mt-1 text-[10px] text-emerald-200">
+                      Night crew status: {incident.crewStatus}
+                    </p>
+                  )}
+                  <p className="mt-1 text-[10px] text-gray-300">
+                    {incident.automatedAction}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2 lg:justify-end">
+                {incident.status === "open" && (
+                  <button
+                    type="button"
+                    onClick={() => updateIncidentStatus(incident.id, "held")}
+                    className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-400/20"
+                    data-ocid={`riskhub.live_incident.hold.${index + 1}`}
+                  >
+                    Assign contractor hold
+                  </button>
+                )}
+                {incident.status !== "resolved" && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateIncidentStatus(incident.id, "resolved")
+                    }
+                    className="rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-400/20"
+                    data-ocid={`riskhub.live_incident.resolve.${index + 1}`}
+                  >
+                    Resolve alert
+                  </button>
+                )}
+              </div>
+            </article>
+          ))}
+        </section>
+      )}
 
       {/* ── KPI Cards ── */}
       <div
@@ -1312,6 +1476,33 @@ export default function RiskHubPage() {
             </div>
           </div>
         </div>
+      )}
+      {snapshotPreview && (
+        <dialog
+          open
+          className="fixed inset-0 z-50 m-0 flex h-full w-full max-h-none max-w-none items-center justify-center border-0 bg-black/80 p-4"
+          aria-label="Live Safety Vision evidence snapshot"
+        >
+          <div className="max-h-full max-w-5xl rounded-xl border border-white/10 bg-[#0A0C0F] p-3">
+            <div className="mb-3 flex items-center justify-between gap-4">
+              <p className="text-sm font-semibold text-white">
+                Captured evidence snapshot
+              </p>
+              <button
+                type="button"
+                onClick={() => setSnapshotPreview(null)}
+                className="rounded px-2 py-1 text-xs text-gray-300 hover:bg-white/10"
+              >
+                Close
+              </button>
+            </div>
+            <img
+              src={snapshotPreview}
+              alt="Expanded Live Safety Vision evidence"
+              className="max-h-[75vh] max-w-full rounded object-contain"
+            />
+          </div>
+        </dialog>
       )}
     </div>
   );

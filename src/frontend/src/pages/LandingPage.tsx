@@ -82,27 +82,27 @@ const MODULES_LIST = [
   },
   {
     icon: TrendingDown,
-    title: "Commercial Defense",
-    desc: "Anticipate claims, detect billing anomalies, control arbitration exposure. EOT scoring and BOQ forensics.",
+    title: "Tender & Cost Intelligence",
+    desc: "Detect tender fraud, analyze BOQ anomalies, and surface procurement and cost risks before award.",
     color: "#FFB300",
-    href: "/app/commercial",
-    id: "commercial",
+    href: "/app/procurement",
+    id: "tender-cost",
   },
   {
     icon: Shield,
-    title: "Governance Oversight",
-    desc: "Ministry-grade transparency, audit trails, accountability maps. Bid rigging alerts and compliance dashboards.",
+    title: "Centralized Risk Hub",
+    desc: "Escalate infrastructure incidents, track contractor holds, and monitor portfolio-wide risk.",
     color: "#FF6D00",
-    href: "/app/governance",
-    id: "governance",
+    href: "/app/risk-hub",
+    id: "risk-hub",
   },
   {
     icon: HardHat,
-    title: "Asset Intelligence",
-    desc: "Predictive maintenance, degradation scoring, sensor diagnostics. Infrastructure health monitoring.",
+    title: "Corridor Fog & Glare Vision",
+    desc: "NHAI gantry camera visibility assist for winter fog, high-beam glare, and night work zones.",
     color: "#C084FC",
-    href: "/app/assets",
-    id: "assets",
+    href: "/app/corridor-fog-glare-vision",
+    id: "corridor-fog-glare",
   },
   {
     icon: Brain,
@@ -132,8 +132,8 @@ const ARCH_LAYERS = [
   {
     num: "03",
     title: "Module Layer",
-    desc: "Procurement, Execution, Commercial, Governance, Assets — five intelligence workspaces",
-    icons: ["Procurement", "Execution", "Commercial", "Governance"],
+    desc: "Procurement, Execution, Delay Prediction, Safety, Assets, and Risk Hub",
+    icons: ["Procurement", "Execution", "Delay", "Safety"],
     id: "module",
   },
   {
@@ -178,15 +178,15 @@ const BENEFITS = [
 const FOOTER_LINKS = {
   Platform: [
     "Command Dashboard",
-    "Project Lifecycle",
+    "Execution Intelligence",
     "National Map",
-    "Vendor Intelligence",
+    "Delay Prediction",
   ],
   Modules: [
     "Procurement Intelligence",
     "Execution Command",
-    "Commercial Risk",
-    "Governance Oversight",
+    "Live Safety Vision",
+    "Risk Hub",
   ],
   Resources: [
     "Documentation",
@@ -1382,10 +1382,9 @@ export default function LandingPage() {
                     mod.href as
                       | "/app/procurement"
                       | "/app/execution"
-                      | "/app/commercial"
-                      | "/app/governance"
-                      | "/app/assets"
                       | "/app/dashboard"
+                      | "/app/risk-hub"
+                      | "/app/corridor-fog-glare-vision"
                   }
                   className="glass-card-hover p-6 flex flex-col group"
                   data-ocid={`landing.module.${mod.id}`}

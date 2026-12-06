@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Slider } from "../components/ui/slider";
+import { useRiskAlerts } from "../context/RiskAlertContext";
 
 const SAMPLE_WIDTH = 320;
 const SAMPLE_HEIGHT = 180;
@@ -129,6 +130,7 @@ function getImageFeatures(
 }
 
 export default function LiveSafetyVisionPage() {
+  const { addIncident } = useRiskAlerts();
   const videoRef = useRef<HTMLVideoElement>(null);
   const sampleCanvasRef = useRef<HTMLCanvasElement>(null);
   const heatmapCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -268,10 +270,23 @@ export default function LiveSafetyVisionPage() {
   }, [alarmMuted]);
 
   const recordAlert = useCallback(
-    (area: number, proxy: number) => {
+    (area: number, proxy: number, source: "webcam" | "simulation") => {
+      let snapshot: string | null = null;
+      try {
+        snapshot =
+          sampleCanvasRef.current?.toDataURL("image/jpeg", 0.6) ?? null;
+      } catch (error) {
+        setCameraError(
+          error instanceof Error
+            ? `Evidence snapshot unavailable: ${error.message}`
+            : "Evidence snapshot unavailable.",
+        );
+      }
+
+      const timestamp = new Date();
       const alert: SafetyAlert = {
         id: Date.now(),
-        timestamp: new Date().toLocaleString("en-IN", {
+        timestamp: timestamp.toLocaleString("en-IN", {
           dateStyle: "medium",
           timeStyle: "medium",
         }),
@@ -280,12 +295,23 @@ export default function LiveSafetyVisionPage() {
         acknowledged: false,
       };
       setAlerts((current) => [alert, ...current].slice(0, 20));
+      addIncident({
+        id: `safety-${timestamp.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
+        timestamp: timestamp.toISOString(),
+        severity: "CRITICAL",
+        severityScore: 100,
+        measuredShiftMm: proxy,
+        snapshot,
+        project: "Delhi-Meerut Expressway Pkg-4",
+        automatedAction: "Work Halted • Evacuation Siren Triggered",
+        source,
+      });
       toast.error("Visual change threshold exceeded", {
         description: `A ${area.toFixed(1)}% frame change was detected. Verify the scene in person.`,
       });
-      playAlarm();
+      if (source === "webcam") playAlarm();
     },
-    [playAlarm],
+    [addIncident, playAlarm],
   );
 
   useEffect(() => {
@@ -378,7 +404,7 @@ export default function LiveSafetyVisionPage() {
         setAboveThreshold(true);
         if (!triggeredRef.current) {
           triggeredRef.current = true;
-          recordAlert(area, proxy);
+          recordAlert(area, proxy, "webcam");
         }
       } else if (area < areaThreshold * 0.65) {
         setAboveThreshold(false);
@@ -841,14 +867,26 @@ export default function LiveSafetyVisionPage() {
                   </button>
                 </>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => void startCamera()}
-                  className="btn-primary inline-flex min-h-11 items-center gap-2 px-4"
-                >
-                  <Camera size={15} />
-                  Start camera
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void startCamera()}
+                    className="btn-primary inline-flex min-h-11 items-center gap-2 px-4"
+                  >
+                    <Camera size={15} />
+                    Start camera
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      recordAlert(12, Math.max(5, shiftProxy), "simulation")
+                    }
+                    className="btn-secondary inline-flex min-h-11 items-center gap-2 px-4"
+                  >
+                    <AlertTriangle size={15} />
+                    Simulate critical alert
+                  </button>
+                </>
               )}
             </div>
 
@@ -1073,7 +1111,7 @@ export default function LiveSafetyVisionPage() {
             </div>
             {alerts.length > 0 && (
               <p className="border-t border-border/50 px-4 py-2 text-[10px] text-gray-500">
-                Local session feed · not connected to the platform Risk Hub
+                Shared persistent feed · synced live with Risk Hub
               </p>
             )}
           </section>

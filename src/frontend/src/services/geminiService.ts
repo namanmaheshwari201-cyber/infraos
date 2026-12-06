@@ -203,12 +203,12 @@ const QA_DATABASE: QAEntry[] = [
   {
     question: "show options",
     answer:
-      "You can review Procurement, Execution, Commercial Risk, Governance, Asset Intelligence, Lifecycle View, or Reports.",
+      "You can review Procurement, Execution Intelligence, Delay Prediction, Live Safety Vision, Corridor Fog & Glare Vision, Satellite Encroachment X-Ray, National Map, Risk Hub, Reports, or Settings.",
   },
   {
     question: "menu",
     answer:
-      "Available modules: Procurement, Execution, Commercial Risk, Governance, Asset Intelligence, Lifecycle, Map, Reports.",
+      "Available modules: Dashboard, Procurement, Execution Intelligence, Delay Prediction, Live Safety Vision, Corridor Fog & Glare Vision, Satellite Encroachment X-Ray, National Map, Risk Hub, Reports, and Settings.",
   },
   { question: "start", answer: "What would you like to review first?" },
   { question: "begin", answer: "What would you like to analyze?" },
@@ -569,11 +569,11 @@ const QA_DATABASE: QAEntry[] = [
       "Yes. InfraOS supports high-level ministry and executive governance dashboards.",
   },
 
-  // ASSET INTELLIGENCE
+  // CORRIDOR FOG & GLARE VISION
   {
-    question: "what is asset intelligence",
+    question: "what is corridor fog and glare vision",
     answer:
-      "Asset Intelligence monitors infrastructure condition after project completion.",
+      "Corridor Fog & Glare Vision is an interactive gantry-camera preview for fog, headlight glare, and night work-zone hazards. It is not certified driver assistance.",
   },
   {
     question: "can infraos track asset health",

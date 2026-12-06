@@ -409,3 +409,33 @@
     background-position: 200% 0;
   }
 }
+
+.satellite-leaflet-map {
+  z-index: 0;
+}
+
+.satellite-leaflet-map .leaflet-popup-content-wrapper,
+.satellite-leaflet-map .leaflet-popup-tip {
+  background: #101820;
+  color: #fff;
+}
+
+.satellite-leaflet-map .leaflet-popup-content {
+  margin: 12px;
+  font-size: 12px;
+}
+
+.satellite-popup p {
+  margin: 6px 0 10px;
+  color: #b6c1cb;
+  font-size: 11px;
+}
+
+.satellite-popup button {
+  border: 1px solid rgba(255, 61, 0, 0.45);
+  border-radius: 4px;
+  background: rgba(255, 61, 0, 0.15);
+  color: #ffe0d8;
+  cursor: pointer;
+  padding: 6px 9px;
+}

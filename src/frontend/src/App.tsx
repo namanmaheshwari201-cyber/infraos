@@ -13,6 +13,7 @@ import { Toaster } from "sonner";
 import AppLayout from "./components/Layout";
 import { OrgProvider } from "./context/OrgContext";
 import { RiskAlertProvider } from "./context/RiskAlertContext";
+import AcousticIntegrityPage from "./pages/AcousticIntegrityPage";
 import CorridorFogGlarePage from "./pages/CorridorFogGlarePage";
 import DashboardPage from "./pages/DashboardPage";
 import DelayPredictionPage from "./pages/DelayPredictionPage";
@@ -33,6 +34,7 @@ const ROUTE_TITLES: Record<string, string> = {
   "/app/execution": "Execution Intelligence | InfraOS",
   "/app/delay-prediction": "Delay Prediction | InfraOS",
   "/app/corridor-fog-glare-vision": "Corridor Fog & Glare Vision | InfraOS",
+  "/app/acoustic-integrity-scan": "Acoustic Integrity Scan | InfraOS",
   "/app/map": "National Map | InfraOS",
   "/app/reports": "Reports | InfraOS",
   "/app/settings": "Settings | InfraOS",
@@ -143,6 +145,11 @@ const corridorFogGlareRoute = createRoute({
   path: "/corridor-fog-glare-vision",
   component: CorridorFogGlarePage,
 });
+const acousticIntegrityRoute = createRoute({
+  getParentRoute: () => appRootRoute,
+  path: "/acoustic-integrity-scan",
+  component: AcousticIntegrityPage,
+});
 
 const routeTree = rootRoute.addChildren([
   landingRoute,
@@ -159,6 +166,7 @@ const routeTree = rootRoute.addChildren([
     satelliteEncroachmentRoute,
     liveSafetyVisionRoute,
     corridorFogGlareRoute,
+    acousticIntegrityRoute,
   ]),
 ]);
 

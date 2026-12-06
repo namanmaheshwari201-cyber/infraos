@@ -298,6 +298,8 @@ FY2023-24,33.8 km/day
           ? `${incident.corridor} · ${incident.drainageFlowBlockedPct}% drain flow blocked`
           : incident.kind === "fog-glare"
             ? `${incident.gantry} · visibility ${incident.visibilityMeters}m · VMS ${incident.vmsWarning}`
+            : incident.kind === "acoustic-integrity"
+              ? `${incident.project} · hollow response (${incident.densityPct}% density)`
             : `${incident.project} · ${incident.measuredShiftMm.toFixed(1)} mm shift detected`;
       return {
         id: incident.id,
@@ -306,7 +308,9 @@ FY2023-24,33.8 km/day
             ? "Satellite Encroachment X-Ray"
             : incident.kind === "fog-glare"
               ? "Corridor Fog & Glare Vision"
-              : "Live Safety Vision",
+              : incident.kind === "acoustic-integrity"
+                ? "Acoustic Integrity Scan"
+                : "Live Safety Vision",
         message,
         time: new Date(incident.timestamp).toLocaleTimeString("en-IN", {
           hour: "2-digit",

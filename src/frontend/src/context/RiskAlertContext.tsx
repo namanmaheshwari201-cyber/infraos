@@ -60,10 +60,27 @@ export interface FogGlareIncident {
   unread: boolean;
 }
 
+export interface AcousticIntegrityIncident {
+  kind: "acoustic-integrity";
+  id: string;
+  timestamp: string;
+  severity: "CRITICAL";
+  severityScore: number;
+  densityPct: number;
+  centroidHz: number;
+  project: string;
+  milestonePayout: string;
+  source: "microphone" | "simulation";
+  automatedAction: string;
+  status: "open" | "held" | "resolved";
+  unread: boolean;
+}
+
 export type RiskIncident =
   | LiveSafetyIncident
   | SatelliteEncroachmentIncident
-  | FogGlareIncident;
+  | FogGlareIncident
+  | AcousticIntegrityIncident;
 
 interface RiskAlertContextValue {
   incidents: RiskIncident[];
@@ -75,6 +92,9 @@ interface RiskAlertContextValue {
   ) => boolean;
   addFogGlareIncident: (
     incident: Omit<FogGlareIncident, "status" | "unread" | "kind">,
+  ) => boolean;
+  addAcousticIncident: (
+    incident: Omit<AcousticIntegrityIncident, "status" | "unread" | "kind">,
   ) => boolean;
   markIncidentsRead: () => void;
   updateIncidentStatus: (id: string, status: RiskIncident["status"]) => void;
@@ -147,6 +167,24 @@ function isRiskIncident(value: unknown): value is RiskIncident {
       (incident.source === "webcam" ||
         incident.source === "simulation" ||
         incident.source === "manual") &&
+      typeof incident.automatedAction === "string" &&
+      (incident.status === "open" ||
+        incident.status === "held" ||
+        incident.status === "resolved") &&
+      typeof incident.unread === "boolean"
+    );
+  }
+  if (incident.kind === "acoustic-integrity") {
+    return (
+      typeof incident.id === "string" &&
+      typeof incident.timestamp === "string" &&
+      incident.severity === "CRITICAL" &&
+      typeof incident.severityScore === "number" &&
+      typeof incident.densityPct === "number" &&
+      typeof incident.centroidHz === "number" &&
+      typeof incident.project === "string" &&
+      typeof incident.milestonePayout === "string" &&
+      (incident.source === "microphone" || incident.source === "simulation") &&
       typeof incident.automatedAction === "string" &&
       (incident.status === "open" ||
         incident.status === "held" ||
@@ -242,6 +280,26 @@ export function RiskAlertProvider({ children }: { children: ReactNode }) {
     [commitIncidents],
   );
 
+  const addAcousticIncident = useCallback(
+    (
+      incident: Omit<
+        AcousticIntegrityIncident,
+        "status" | "unread" | "kind"
+      >,
+    ) => {
+      const created: AcousticIntegrityIncident = {
+        ...incident,
+        kind: "acoustic-integrity",
+        status: "open",
+        unread: true,
+      };
+      return commitIncidents(
+        [created, ...incidentsRef.current].slice(0, MAX_STORED_ALERTS),
+      );
+    },
+    [commitIncidents],
+  );
+
   const markIncidentsRead = useCallback(() => {
     const unread = incidentsRef.current.filter((incident) => incident.unread);
     if (unread.length === 0) return;
@@ -297,6 +355,7 @@ export function RiskAlertProvider({ children }: { children: ReactNode }) {
         addIncident,
         addSatelliteIncident,
         addFogGlareIncident,
+        addAcousticIncident,
         markIncidentsRead,
         updateIncidentStatus,
       }}

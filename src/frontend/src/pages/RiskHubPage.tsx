@@ -612,6 +612,8 @@ export default function RiskHubPage() {
                       ? "Map scan record"
                       : incident.kind === "fog-glare"
                         ? "Visibility alert"
+                        : incident.kind === "acoustic-integrity"
+                          ? "Acoustic tap record"
                         : "No snapshot"}
                   </div>
                 )}
@@ -660,6 +662,8 @@ export default function RiskHubPage() {
                       ? "Satellite Encroachment X-Ray"
                       : incident.kind === "fog-glare"
                         ? `${incident.gantry} · ${incident.source}`
+                        : incident.kind === "acoustic-integrity"
+                          ? `Acoustic Integrity Scan · ${incident.source}`
                         : incident.source === "simulation"
                           ? "Simulated event"
                           : "Webcam alert"}
@@ -669,6 +673,8 @@ export default function RiskHubPage() {
                       ? `Encroached area: ${incident.encroachedAreaSqm.toLocaleString("en-IN")} sq.m · drain flow blocked: ${incident.drainageFlowBlockedPct}%`
                       : incident.kind === "fog-glare"
                         ? `Visibility at alert: ${incident.visibilityMeters}m · VMS ${incident.vmsWarning}`
+                        : incident.kind === "acoustic-integrity"
+                          ? `Hollow response: ${incident.densityPct}% density · spectral centroid ${incident.centroidHz} Hz`
                         : `Measured micro-shift: ${incident.measuredShiftMm.toFixed(1)} mm`}
                   </p>
                   {incident.kind === "satellite-encroachment" && (
@@ -680,6 +686,12 @@ export default function RiskHubPage() {
                   {incident.kind === "fog-glare" && (
                     <p className="mt-1 text-[10px] text-emerald-200">
                       Night crew status: {incident.crewStatus}
+                    </p>
+                  )}
+                  {incident.kind === "acoustic-integrity" && (
+                    <p className="mt-1 text-[10px] text-amber-200">
+                      Milestone payout: {incident.milestonePayout} · qualified
+                      structural inspection required
                     </p>
                   )}
                   <p className="mt-1 text-[10px] text-gray-300">

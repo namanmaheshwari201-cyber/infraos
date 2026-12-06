@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-router";
 import {
   Activity,
+  AudioLines,
   Bell,
   Building2,
   Check,
@@ -76,6 +77,12 @@ const NAV = [
         label: "Corridor Fog & Glare Vision",
         icon: Eye,
         path: "/app/corridor-fog-glare-vision",
+      },
+      {
+        id: "acoustic-integrity-scan",
+        label: "Acoustic Integrity Scan",
+        icon: AudioLines,
+        path: "/app/acoustic-integrity-scan",
       },
     ],
   },

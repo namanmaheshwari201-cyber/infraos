@@ -79,6 +79,12 @@ const NAV = [
         icon: HardHat,
         path: "/app/assets",
       },
+      {
+        id: "live-safety-vision",
+        label: "Live Safety Vision",
+        icon: Activity,
+        path: "/app/live-safety-vision",
+      },
     ],
   },
   {

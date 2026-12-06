@@ -1,0 +1,746 @@
+import {
+  Activity,
+  AlertTriangle,
+  Bell,
+  Camera,
+  Check,
+  Clock,
+  Info,
+  Lock,
+  Unlock,
+  VideoOff,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+import { Slider } from "../components/ui/slider";
+
+const SAMPLE_WIDTH = 160;
+const SAMPLE_HEIGHT = 90;
+
+interface SafetyAlert {
+  id: number;
+  timestamp: string;
+  changedArea: number;
+  shiftProxy: number;
+  acknowledged: boolean;
+}
+
+function drawCameraFrame(
+  video: HTMLVideoElement,
+  canvas: HTMLCanvasElement,
+  context: CanvasRenderingContext2D,
+) {
+  const sourceAspect = video.videoWidth / video.videoHeight;
+  const targetAspect = SAMPLE_WIDTH / SAMPLE_HEIGHT;
+
+  if (sourceAspect > targetAspect) {
+    const sourceWidth = video.videoHeight * targetAspect;
+    context.drawImage(
+      video,
+      (video.videoWidth - sourceWidth) / 2,
+      0,
+      sourceWidth,
+      video.videoHeight,
+      0,
+      0,
+      canvas.width,
+      canvas.height,
+    );
+    return;
+  }
+
+  const sourceHeight = video.videoWidth / targetAspect;
+  context.drawImage(
+    video,
+    0,
+    (video.videoHeight - sourceHeight) / 2,
+    video.videoWidth,
+    sourceHeight,
+    0,
+    0,
+    canvas.width,
+    canvas.height,
+  );
+}
+
+export default function LiveSafetyVisionPage() {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const sampleCanvasRef = useRef<HTMLCanvasElement>(null);
+  const heatmapCanvasRef = useRef<HTMLCanvasElement>(null);
+  const referenceImageRef = useRef<ImageData | null>(null);
+  const animationFrameRef = useRef<number | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const triggeredRef = useRef(false);
+  const lastFrameTimeRef = useRef(0);
+
+  const [stream, setStream] = useState<MediaStream | null>(null);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [sensitivityMm, setSensitivityMm] = useState(5);
+  const [referenceLocked, setReferenceLocked] = useState(false);
+  const [stability, setStability] = useState(100);
+  const [changedArea, setChangedArea] = useState(0);
+  const [shiftProxy, setShiftProxy] = useState(0);
+  const [aboveThreshold, setAboveThreshold] = useState(false);
+  const [alerts, setAlerts] = useState<SafetyAlert[]>([]);
+
+  const cameraActive = stream !== null;
+
+  useEffect(() => {
+    if (!stream) return;
+    const video = videoRef.current;
+    if (!video) return;
+
+    video.srcObject = stream;
+    void video.play().catch((error: unknown) => {
+      setCameraError(
+        error instanceof Error
+          ? error.message
+          : "The webcam feed could not start.",
+      );
+    });
+
+    return () => {
+      for (const track of stream.getTracks()) track.stop();
+      video.srcObject = null;
+    };
+  }, [stream]);
+
+  useEffect(
+    () => () => {
+      if (animationFrameRef.current !== null) {
+        cancelAnimationFrame(animationFrameRef.current);
+      }
+      if (audioContextRef.current) {
+        void audioContextRef.current.close();
+      }
+    },
+    [],
+  );
+
+  const playAlarm = useCallback(() => {
+    const audioContext = audioContextRef.current;
+    if (!audioContext) {
+      setAudioError(
+        "Alarm audio is unavailable. Check your browser audio settings.",
+      );
+      return;
+    }
+
+    try {
+      if (audioContext.state === "suspended") {
+        void audioContext.resume().catch((error: unknown) => {
+          setAudioError(
+            error instanceof Error
+              ? error.message
+              : "The alarm audio could not resume.",
+          );
+        });
+      }
+      const oscillator = audioContext.createOscillator();
+      const gain = audioContext.createGain();
+      const now = audioContext.currentTime;
+      oscillator.type = "square";
+      oscillator.frequency.setValueAtTime(740, now);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.setValueAtTime(0.16, now + 0.04);
+      gain.gain.setValueAtTime(0.0001, now + 0.2);
+      gain.gain.setValueAtTime(0.16, now + 0.27);
+      gain.gain.setValueAtTime(0.0001, now + 0.44);
+      oscillator.connect(gain);
+      gain.connect(audioContext.destination);
+      oscillator.start(now);
+      oscillator.stop(now + 0.46);
+    } catch (error) {
+      setAudioError(
+        error instanceof Error
+          ? error.message
+          : "The alarm sound could not play.",
+      );
+    }
+  }, []);
+
+  const recordAlert = useCallback(
+    (area: number, proxy: number) => {
+      const alert: SafetyAlert = {
+        id: Date.now(),
+        timestamp: new Date().toLocaleString("en-IN", {
+          dateStyle: "medium",
+          timeStyle: "medium",
+        }),
+        changedArea: area,
+        shiftProxy: proxy,
+        acknowledged: false,
+      };
+      setAlerts((current) => [alert, ...current].slice(0, 20));
+      toast.error("Visual change threshold exceeded", {
+        description: `A ${area.toFixed(1)}% frame change was detected. Verify the scene in person.`,
+      });
+      playAlarm();
+    },
+    [playAlarm],
+  );
+
+  useEffect(() => {
+    if (!cameraActive || !referenceLocked) return;
+
+    const video = videoRef.current;
+    const sampleCanvas = sampleCanvasRef.current;
+    const heatmapCanvas = heatmapCanvasRef.current;
+    const reference = referenceImageRef.current;
+    const sampleContext = sampleCanvas?.getContext("2d", {
+      willReadFrequently: true,
+    });
+    const heatmapContext = heatmapCanvas?.getContext("2d");
+    if (
+      !video ||
+      !sampleCanvas ||
+      !heatmapCanvas ||
+      !sampleContext ||
+      !heatmapContext ||
+      !reference
+    ) {
+      return;
+    }
+
+    const pixelThreshold = 10 + (sensitivityMm - 1) * 2.5;
+    const areaThreshold = 0.35 + (sensitivityMm - 1) * 0.25;
+
+    const processFrame = (time: number) => {
+      animationFrameRef.current = requestAnimationFrame(processFrame);
+      if (
+        video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+        time - lastFrameTimeRef.current < 120
+      ) {
+        return;
+      }
+      lastFrameTimeRef.current = time;
+
+      drawCameraFrame(video, sampleCanvas, sampleContext);
+      const current = sampleContext.getImageData(
+        0,
+        0,
+        SAMPLE_WIDTH,
+        SAMPLE_HEIGHT,
+      );
+      const heatmap = heatmapContext.createImageData(
+        SAMPLE_WIDTH,
+        SAMPLE_HEIGHT,
+      );
+      let changedPixels = 0;
+
+      for (let pixel = 0; pixel < current.data.length; pixel += 4) {
+        const currentLuma =
+          current.data[pixel] * 0.299 +
+          current.data[pixel + 1] * 0.587 +
+          current.data[pixel + 2] * 0.114;
+        const referenceLuma =
+          reference.data[pixel] * 0.299 +
+          reference.data[pixel + 1] * 0.587 +
+          reference.data[pixel + 2] * 0.114;
+        const difference = Math.abs(currentLuma - referenceLuma);
+
+        if (difference > pixelThreshold) {
+          changedPixels += 1;
+          const output =
+            difference > pixelThreshold + 24 ? [255, 40, 20] : [255, 220, 0];
+          heatmap.data[pixel] = output[0];
+          heatmap.data[pixel + 1] = output[1];
+          heatmap.data[pixel + 2] = output[2];
+          heatmap.data[pixel + 3] = 170;
+        }
+      }
+
+      heatmapContext.putImageData(heatmap, 0, 0);
+      const area = (changedPixels / (SAMPLE_WIDTH * SAMPLE_HEIGHT)) * 100;
+      const proxy = Math.min(10, (area / areaThreshold) * sensitivityMm);
+      setChangedArea(area);
+      setShiftProxy(proxy);
+      setStability(Math.max(0, 100 - area));
+
+      if (area >= areaThreshold) {
+        setAboveThreshold(true);
+        if (!triggeredRef.current) {
+          triggeredRef.current = true;
+          recordAlert(area, proxy);
+        }
+      } else if (area < areaThreshold * 0.65) {
+        setAboveThreshold(false);
+        triggeredRef.current = false;
+      }
+    };
+
+    animationFrameRef.current = requestAnimationFrame(processFrame);
+    return () => {
+      if (animationFrameRef.current !== null) {
+        cancelAnimationFrame(animationFrameRef.current);
+      }
+    };
+  }, [cameraActive, recordAlert, referenceLocked, sensitivityMm]);
+
+  async function startCamera() {
+    setCameraError(null);
+    setAudioError(null);
+
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      setCameraError(
+        "Camera access requires a secure context (HTTPS or localhost) and a supported browser.",
+      );
+      return;
+    }
+
+    if (typeof window.AudioContext === "undefined") {
+      setAudioError(
+        "Web Audio is not supported by this browser; audible alerts are unavailable.",
+      );
+    } else {
+      try {
+        const audioContext = new AudioContext();
+        audioContextRef.current = audioContext;
+        await audioContext.resume();
+      } catch (error) {
+        setAudioError(
+          error instanceof Error
+            ? error.message
+            : "Audio could not be enabled.",
+        );
+      }
+    }
+
+    try {
+      const cameraStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+      });
+      setStream(cameraStream);
+      setReferenceLocked(false);
+      referenceImageRef.current = null;
+    } catch (error) {
+      setCameraError(
+        error instanceof Error
+          ? error.message
+          : "Camera access was denied or unavailable.",
+      );
+    }
+  }
+
+  function stopCamera() {
+    setStream(null);
+    setReferenceLocked(false);
+    referenceImageRef.current = null;
+    triggeredRef.current = false;
+    setAboveThreshold(false);
+    setChangedArea(0);
+    setShiftProxy(0);
+    setStability(100);
+    const context = heatmapCanvasRef.current?.getContext("2d");
+    context?.clearRect(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+  }
+
+  function lockReference() {
+    const video = videoRef.current;
+    const canvas = sampleCanvasRef.current;
+    const context = canvas?.getContext("2d", { willReadFrequently: true });
+    if (!video || !canvas || !context || video.videoWidth === 0) {
+      setCameraError(
+        "Wait for the camera feed to become ready before locking a reference.",
+      );
+      return;
+    }
+
+    drawCameraFrame(video, canvas, context);
+    referenceImageRef.current = context.getImageData(
+      0,
+      0,
+      SAMPLE_WIDTH,
+      SAMPLE_HEIGHT,
+    );
+    triggeredRef.current = false;
+    lastFrameTimeRef.current = 0;
+    setAboveThreshold(false);
+    setChangedArea(0);
+    setShiftProxy(0);
+    setStability(100);
+    setReferenceLocked(true);
+  }
+
+  const ringColor = aboveThreshold ? "#FF4D4F" : "#00D4FF";
+
+  return (
+    <main
+      className="min-h-full space-y-5 p-4 md:p-6"
+      style={{ background: "#0A0C0F" }}
+    >
+      <header className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <div className="mb-2 flex items-center gap-2 text-xs text-gray-500">
+            <Activity size={13} className="text-primary" />
+            SAFETY &amp; MONITORING
+          </div>
+          <h1 className="text-2xl font-bold tracking-tight text-white">
+            Live Safety Vision
+          </h1>
+          <p className="mt-1 text-sm text-gray-400">
+            Camera-based visual-change monitor
+          </p>
+        </div>
+        <span className="badge-warning">Experimental · Not safety-rated</span>
+      </header>
+
+      <div
+        role="note"
+        className="flex gap-3 rounded-lg border px-4 py-3 text-sm"
+        style={{
+          background: "rgba(255,179,0,0.07)",
+          borderColor: "rgba(255,179,0,0.25)",
+          color: "#E6C76A",
+        }}
+      >
+        <Info size={18} className="mt-0.5 shrink-0" />
+        <p>
+          Pixel changes can be caused by lighting, camera movement, or
+          vibration. This prototype cannot detect collapse or measure structural
+          movement in millimeters. Do not use it for life-safety decisions.
+        </p>
+      </div>
+
+      {aboveThreshold && (
+        <div
+          role="alert"
+          className="flex animate-pulse items-center gap-3 rounded-lg border px-4 py-3 font-bold"
+          style={{
+            background: "rgba(255,61,0,0.16)",
+            borderColor: "rgba(255,61,0,0.55)",
+            color: "#FF7777",
+          }}
+        >
+          <AlertTriangle size={20} />
+          VISUAL CHANGE THRESHOLD EXCEEDED — VERIFY THE SCENE IN PERSON
+        </div>
+      )}
+
+      <section className="grid gap-5 xl:grid-cols-[minmax(0,1.7fr)_minmax(320px,0.8fr)]">
+        <div className="glass-card overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/50 px-4 py-3">
+            <div className="flex items-center gap-2">
+              <Camera size={16} className="text-primary" />
+              <h2 className="text-sm font-semibold text-white">
+                Live webcam feed
+              </h2>
+            </div>
+            <span className="flex items-center gap-2 text-xs text-gray-400">
+              <span
+                className={`h-2 w-2 rounded-full ${cameraActive ? "bg-green-400" : "bg-gray-600"}`}
+              />
+              {cameraActive ? "LIVE" : "CAMERA OFF"}
+            </span>
+          </div>
+
+          <div className="relative aspect-video overflow-hidden bg-black">
+            <video
+              ref={videoRef}
+              autoPlay
+              muted
+              playsInline
+              aria-label="Live webcam feed"
+              className={`h-full w-full object-cover ${cameraActive ? "" : "hidden"}`}
+            />
+            {!cameraActive && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-gray-500">
+                <VideoOff size={32} />
+                <span className="text-sm">Camera feed is stopped</span>
+              </div>
+            )}
+            <canvas
+              ref={heatmapCanvasRef}
+              width={SAMPLE_WIDTH}
+              height={SAMPLE_HEIGHT}
+              aria-label="Pixel difference heatmap overlay"
+              className="pointer-events-none absolute inset-0 h-full w-full object-cover"
+              style={{ imageRendering: "pixelated" }}
+            />
+            <canvas
+              ref={sampleCanvasRef}
+              width={SAMPLE_WIDTH}
+              height={SAMPLE_HEIGHT}
+              className="hidden"
+            />
+            {referenceLocked && (
+              <span className="absolute left-3 top-3 flex items-center gap-1.5 rounded bg-black/70 px-2 py-1 text-[10px] font-semibold tracking-wider text-primary">
+                <Lock size={11} /> REFERENCE LOCKED
+              </span>
+            )}
+            {cameraActive && (
+              <span className="absolute bottom-3 right-3 rounded bg-black/70 px-2 py-1 font-mono text-[10px] text-gray-300">
+                {SAMPLE_WIDTH} × {SAMPLE_HEIGHT} PX ANALYSIS
+              </span>
+            )}
+          </div>
+
+          <div className="space-y-4 p-4">
+            <div className="flex flex-wrap gap-2">
+              {cameraActive ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={lockReference}
+                    className="btn-primary inline-flex min-h-11 items-center gap-2 px-4"
+                  >
+                    {referenceLocked ? (
+                      <Unlock size={15} />
+                    ) : (
+                      <Lock size={15} />
+                    )}
+                    {referenceLocked
+                      ? "Relock Reference"
+                      : "Lock Reference Structure"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={stopCamera}
+                    className="btn-secondary min-h-11 px-4"
+                  >
+                    Stop camera
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void startCamera()}
+                  className="btn-primary inline-flex min-h-11 items-center gap-2 px-4"
+                >
+                  <Camera size={15} />
+                  Start camera
+                </button>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-border/60 bg-black/20 p-3">
+              <div className="mb-3 flex items-center justify-between gap-3">
+                <label
+                  htmlFor="sensitivity"
+                  className="text-sm font-medium text-gray-200"
+                >
+                  Sensitivity threshold
+                </label>
+                <span className="font-mono text-sm font-bold text-primary">
+                  {sensitivityMm} mm*
+                </span>
+              </div>
+              <Slider
+                id="sensitivity"
+                aria-label="Sensitivity threshold in nominal millimeter settings"
+                min={1}
+                max={10}
+                step={1}
+                value={[sensitivityMm]}
+                onValueChange={(value) => setSensitivityMm(value[0])}
+              />
+              <div className="mt-2 flex justify-between text-[10px] text-gray-500">
+                <span>1 mm · more sensitive</span>
+                <span>10 mm · less sensitive</span>
+              </div>
+              <p className="mt-2 text-[11px] leading-relaxed text-gray-500">
+                *Nominal visual-sensitivity setting only. It is not a calibrated
+                physical displacement threshold.
+              </p>
+            </div>
+
+            {cameraError && (
+              <p role="alert" className="text-sm text-red-300">
+                Camera: {cameraError}
+              </p>
+            )}
+            {audioError && (
+              <output className="text-sm text-amber-300">
+                Alarm: {audioError}
+              </output>
+            )}
+          </div>
+        </div>
+
+        <div className="space-y-5">
+          <section className="glass-card p-4">
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">
+                Live stability
+              </h2>
+              <Activity size={16} style={{ color: ringColor }} />
+            </div>
+            <div className="flex items-center gap-5">
+              <div className="relative h-28 w-28 shrink-0">
+                <svg
+                  viewBox="0 0 100 100"
+                  className="h-full w-full -rotate-90"
+                  role="img"
+                  aria-label="Visual stability gauge"
+                >
+                  <title>
+                    {referenceLocked
+                      ? `Visual stability ${stability.toFixed(1)} percent`
+                      : "Visual stability unavailable until a reference is locked"}
+                  </title>
+                  <circle
+                    cx="50"
+                    cy="50"
+                    r="42"
+                    fill="none"
+                    stroke="rgba(255,255,255,0.08)"
+                    strokeWidth="8"
+                  />
+                  <circle
+                    cx="50"
+                    cy="50"
+                    r="42"
+                    fill="none"
+                    stroke={ringColor}
+                    strokeWidth="8"
+                    strokeLinecap="round"
+                    strokeDasharray={`${referenceLocked ? (stability / 100) * 264 : 0} 264`}
+                    style={{
+                      transition:
+                        "stroke-dasharray 180ms ease, stroke 180ms ease",
+                    }}
+                  />
+                </svg>
+                <div className="absolute inset-0 flex flex-col items-center justify-center">
+                  <span className="font-mono text-xl font-bold text-white">
+                    {referenceLocked ? `${stability.toFixed(1)}%` : "—"}
+                  </span>
+                  <span className="text-[9px] tracking-widest text-gray-500">
+                    VISUAL
+                  </span>
+                </div>
+              </div>
+              <div className="min-w-0">
+                <p className="text-label">Status</p>
+                <p
+                  className="mt-1 text-sm font-bold"
+                  style={{ color: aboveThreshold ? "#FF6B6B" : "#00E676" }}
+                >
+                  {aboveThreshold
+                    ? "CRITICAL VISUAL SHIFT"
+                    : referenceLocked
+                      ? "STABLE"
+                      : "REFERENCE REQUIRED"}
+                </p>
+                <p className="mt-3 text-label">Changed frame area</p>
+                <p className="mt-1 font-mono text-lg text-primary">
+                  {changedArea.toFixed(2)}%
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 border-t border-border/50 pt-3">
+              <div className="flex items-end justify-between gap-3">
+                <div>
+                  <p className="text-label">Visual shift proxy</p>
+                  <p className="mt-1 font-mono text-2xl font-semibold text-white">
+                    {referenceLocked ? shiftProxy.toFixed(1) : "—"}{" "}
+                    <span className="text-sm text-gray-400">mm*</span>
+                  </p>
+                </div>
+                <p className="max-w-36 text-right text-[10px] leading-relaxed text-gray-500">
+                  Relative image-change estimate; not a physical measurement.
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <section className="glass-card overflow-hidden">
+            <div className="flex items-center justify-between border-b border-border/50 px-4 py-3">
+              <div className="flex items-center gap-2">
+                <Bell size={15} className="text-red-400" />
+                <h2 className="text-sm font-semibold text-white">
+                  Site Collapse Alerts
+                </h2>
+              </div>
+              <span className="font-mono text-xs text-gray-500">
+                {alerts.length.toString().padStart(2, "0")}
+              </span>
+            </div>
+            <div className="max-h-80 divide-y divide-border/40 overflow-y-auto">
+              {alerts.length === 0 ? (
+                <div className="flex flex-col items-center gap-2 px-4 py-8 text-center">
+                  <Check size={20} className="text-green-400" />
+                  <p className="text-sm text-gray-300">
+                    No visual-change alerts
+                  </p>
+                  <p className="text-xs text-gray-500">
+                    Lock a reference to begin monitoring this camera view.
+                  </p>
+                </div>
+              ) : (
+                alerts.map((alert) => (
+                  <article key={alert.id} className="flex gap-3 px-4 py-3">
+                    <AlertTriangle
+                      size={16}
+                      className="mt-0.5 shrink-0 text-red-400"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="badge-critical">
+                          {alert.acknowledged ? "ACKNOWLEDGED" : "ACTIVE"}
+                        </span>
+                        <span className="flex items-center gap-1 text-[10px] text-gray-500">
+                          <Clock size={10} />
+                          {alert.timestamp}
+                        </span>
+                      </div>
+                      <p className="mt-2 text-xs font-medium text-gray-200">
+                        Visual change threshold exceeded
+                      </p>
+                      <p className="mt-1 font-mono text-[10px] text-gray-500">
+                        {alert.changedArea.toFixed(2)}% frame change ·{" "}
+                        {alert.shiftProxy.toFixed(1)} mm* proxy
+                      </p>
+                      {!alert.acknowledged && (
+                        <button
+                          type="button"
+                          className="mt-2 text-xs text-primary hover:underline"
+                          onClick={() =>
+                            setAlerts((current) =>
+                              current.map((item) =>
+                                item.id === alert.id
+                                  ? { ...item, acknowledged: true }
+                                  : item,
+                              ),
+                            )
+                          }
+                        >
+                          Acknowledge
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                ))
+              )}
+            </div>
+            {alerts.length > 0 && (
+              <p className="border-t border-border/50 px-4 py-2 text-[10px] text-gray-500">
+                Local session feed · not connected to the platform Risk Hub
+              </p>
+            )}
+          </section>
+        </div>
+      </section>
+
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-[10px] text-gray-500">
+        <span className="flex items-center gap-1.5">
+          <span className="h-2 w-2 rounded-full bg-yellow-300" /> Difference
+          detected
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="h-2 w-2 rounded-full bg-red-500" /> Strong pixel
+          difference
+        </span>
+        <span className="flex items-center gap-1.5">
+          <Lock size={11} /> Reference comparison active
+        </span>
+      </div>
+    </main>
+  );
+}

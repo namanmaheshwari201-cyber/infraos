@@ -21,6 +21,7 @@ import ExecutionPage from "./pages/ExecutionPage";
 import GovernancePage from "./pages/GovernancePage";
 import LandingPage from "./pages/LandingPage";
 import LifecyclePage from "./pages/LifecyclePage";
+import LiveSafetyVisionPage from "./pages/LiveSafetyVisionPage";
 import MapPage from "./pages/MapPage";
 import ProcurementPage from "./pages/ProcurementPage";
 import ReportsPage from "./pages/ReportsPage";
@@ -44,6 +45,7 @@ const ROUTE_TITLES: Record<string, string> = {
   "/app/settings": "Settings | InfraOS",
   "/app/audit-trail": "Audit Trail | InfraOS",
   "/app/risk-hub": "Risk Hub | InfraOS",
+  "/app/live-safety-vision": "Live Safety Vision | InfraOS",
 };
 
 function TitleUpdater() {
@@ -163,6 +165,11 @@ const riskHubRoute = createRoute({
   path: "/risk-hub",
   component: RiskHubPage,
 });
+const liveSafetyVisionRoute = createRoute({
+  getParentRoute: () => appRootRoute,
+  path: "/live-safety-vision",
+  component: LiveSafetyVisionPage,
+});
 
 const routeTree = rootRoute.addChildren([
   landingRoute,
@@ -182,6 +189,7 @@ const routeTree = rootRoute.addChildren([
     settingsRoute,
     auditTrailRoute,
     riskHubRoute,
+    liveSafetyVisionRoute,
   ]),
 ]);
 

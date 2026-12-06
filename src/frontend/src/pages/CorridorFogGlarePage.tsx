@@ -13,9 +13,54 @@ import { useRiskAlerts } from "../context/RiskAlertContext";
 const FRAME_WIDTH = 640;
 const FRAME_HEIGHT = 360;
 const CELL_SIZE = 40;
+const MAX_OBJECT_BOXES = 4;
+
+type EdgeRegion = {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  strength: number;
+};
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
+}
+
+function drawFogOverlay(
+  context: CanvasRenderingContext2D,
+  time: number,
+  strength: number,
+) {
+  if (strength <= 0) return;
+  const opacity = strength / 100;
+  const base = context.createLinearGradient(0, 0, 0, FRAME_HEIGHT);
+  base.addColorStop(0, `rgba(226,237,240,${opacity * 0.45})`);
+  base.addColorStop(0.35, `rgba(240,245,245,${opacity * 0.78})`);
+  base.addColorStop(0.72, `rgba(218,231,235,${opacity * 0.62})`);
+  base.addColorStop(1, `rgba(242,246,246,${opacity * 0.82})`);
+  context.fillStyle = base;
+  context.fillRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+
+  context.save();
+  context.globalCompositeOperation = "screen";
+  for (let band = 0; band < 4; band += 1) {
+    const drift = Math.sin(time / 1800 + band * 1.7) * 55;
+    const y = 55 + band * 79 + drift;
+    const mist = context.createRadialGradient(
+      FRAME_WIDTH * (0.18 + band * 0.22),
+      y,
+      8,
+      FRAME_WIDTH * (0.18 + band * 0.22),
+      y,
+      210,
+    );
+    mist.addColorStop(0, `rgba(248,251,252,${opacity * 0.34})`);
+    mist.addColorStop(1, "rgba(248,251,252,0)");
+    context.fillStyle = mist;
+    context.fillRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+  }
+  context.restore();
 }
 
 function enhanceFrame(
@@ -24,61 +69,71 @@ function enhanceFrame(
   strength: number,
 ) {
   const image = source.getImageData(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
-  const pixels = image.data;
+  const sourcePixels = image.data;
   const histogram = new Uint32Array(256);
 
-  for (let index = 0; index < pixels.length; index += 4) {
+  for (let index = 0; index < sourcePixels.length; index += 4) {
     const luminance = Math.round(
-      pixels[index] * 0.299 +
-        pixels[index + 1] * 0.587 +
-        pixels[index + 2] * 0.114,
+      sourcePixels[index] * 0.299 +
+        sourcePixels[index + 1] * 0.587 +
+        sourcePixels[index + 2] * 0.114,
     );
-    histogram[luminance] += 1;
+    if (luminance <= 230) histogram[luminance] += 1;
   }
 
-  const pixelCount = FRAME_WIDTH * FRAME_HEIGHT;
+  const pixelCount = histogram.reduce((total, count) => total + count, 0);
   let low = 0;
-  let high = 255;
+  let high = 220;
   let cumulative = 0;
   for (let value = 0; value < 256; value += 1) {
     cumulative += histogram[value];
-    if (cumulative >= pixelCount * 0.04) {
+    if (pixelCount > 0 && cumulative >= pixelCount * 0.04) {
       low = value;
       break;
     }
   }
   cumulative = 0;
-  for (let value = 255; value >= 0; value -= 1) {
+  for (let value = 230; value >= 0; value -= 1) {
     cumulative += histogram[value];
-    if (cumulative >= pixelCount * 0.04) {
+    if (pixelCount > 0 && cumulative >= pixelCount * 0.08) {
       high = value;
       break;
     }
   }
 
   const amount = strength / 100;
-  for (let index = 0; index < pixels.length; index += 4) {
-    const red = pixels[index];
-    const green = pixels[index + 1];
-    const blue = pixels[index + 2];
-    const luminance = red * 0.299 + green * 0.587 + blue * 0.114;
-    const stretched = clamp(((luminance - low) / Math.max(1, high - low)) * 255, 0, 255);
-    const glareSuppressed =
-      luminance > 215 ? 215 + (stretched - 215) * 0.45 : stretched;
-    const adjusted = luminance + (glareSuppressed - luminance) * amount;
-    const ratio = luminance > 0 ? adjusted / luminance : 1;
-    pixels[index] = clamp(red * ratio, 0, 255);
-    pixels[index + 1] = clamp(green * ratio, 0, 255);
-    pixels[index + 2] = clamp(blue * ratio, 0, 255);
+  const originalLuminance = new Uint8Array(FRAME_WIDTH * FRAME_HEIGHT);
+  for (let index = 0; index < sourcePixels.length; index += 4) {
+    const inputLuminance =
+      sourcePixels[index] * 0.299 +
+      sourcePixels[index + 1] * 0.587 +
+      sourcePixels[index + 2] * 0.114;
+    originalLuminance[index / 4] = Math.round(inputLuminance);
+    const stretched = clamp(
+      ((inputLuminance - low) / Math.max(1, high - low)) * 255,
+      0,
+      255,
+    );
+    const gammaLifted = 255 * (stretched / 255) ** 0.65;
+    const localContrast = inputLuminance + (gammaLifted - inputLuminance) * amount;
+    const rolledOff =
+      localContrast > 210
+        ? 210 + 40 * (1 - Math.exp(-(localContrast - 210) / 40))
+        : localContrast;
+    const outputLuminance = clamp(rolledOff, 0, 250);
+    // Restrained cyan monochrome keeps every channel bounded and avoids hue clipping.
+    sourcePixels[index] = Math.round(outputLuminance * 0.72);
+    sourcePixels[index + 1] = Math.round(outputLuminance * 0.9);
+    sourcePixels[index + 2] = Math.round(outputLuminance);
+    sourcePixels[index + 3] = 255;
   }
 
   target.putImageData(image, 0, 0);
   const processed = target.getImageData(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
   const output = processed.data;
-  const edgesPerCell = new Uint16Array(
-    Math.ceil(FRAME_WIDTH / CELL_SIZE) * Math.ceil(FRAME_HEIGHT / CELL_SIZE),
-  );
   const cellsAcross = Math.ceil(FRAME_WIDTH / CELL_SIZE);
+  const cellsDown = Math.ceil(FRAME_HEIGHT / CELL_SIZE);
+  const edgeCells = new Uint16Array(cellsAcross * cellsDown);
 
   const luminanceAt = (x: number, y: number) => {
     const index = (y * FRAME_WIDTH + x) * 4;
@@ -86,6 +141,13 @@ function enhanceFrame(
   };
   for (let y = 1; y < FRAME_HEIGHT - 1; y += 1) {
     for (let x = 1; x < FRAME_WIDTH - 1; x += 1) {
+      const sourceIndex = y * FRAME_WIDTH + x;
+      const sourceLuminance = originalLuminance[sourceIndex];
+      if (sourceLuminance > 230) continue;
+      const centerX = FRAME_WIDTH / 2;
+      const centerY = FRAME_HEIGHT / 2;
+      const radius = Math.hypot((x - centerX) / 0.78, (y - centerY) / 0.8);
+      if (sourceLuminance > 210 && radius < 88) continue;
       const gx =
         -luminanceAt(x - 1, y - 1) +
         luminanceAt(x + 1, y - 1) -
@@ -104,29 +166,106 @@ function enhanceFrame(
       if (magnitude < 190) continue;
 
       const index = (y * FRAME_WIDTH + x) * 4;
-      output[index] = magnitude > 340 ? 255 : 83;
-      output[index + 1] = magnitude > 340 ? 174 : 255;
-      output[index + 2] = magnitude > 340 ? 32 : 118;
+      const edgeBrightness = clamp(140 + magnitude * 0.14, 0, 240);
+      output[index] = Math.round(edgeBrightness * 0.3);
+      output[index + 1] = Math.round(edgeBrightness * 0.82);
+      output[index + 2] = edgeBrightness;
       output[index + 3] = 255;
-      const cell = Math.floor(y / CELL_SIZE) * cellsAcross + Math.floor(x / CELL_SIZE);
-      edgesPerCell[cell] += 1;
+      const cell =
+        Math.floor(y / CELL_SIZE) * cellsAcross + Math.floor(x / CELL_SIZE);
+      edgeCells[cell] += 1;
     }
   }
   target.putImageData(processed, 0, 0);
 
+  const visited = new Uint8Array(edgeCells.length);
+  const regions: EdgeRegion[] = [];
+  for (let cell = 0; cell < edgeCells.length; cell += 1) {
+    if (visited[cell] || edgeCells[cell] < 65) continue;
+    const queue = [cell];
+    visited[cell] = 1;
+    let minColumn = cell % cellsAcross;
+    let maxColumn = minColumn;
+    let minRow = Math.floor(cell / cellsAcross);
+    let maxRow = minRow;
+    let strengthTotal = 0;
+    let cellCount = 0;
+
+    while (queue.length) {
+      const current = queue.pop();
+      if (current === undefined) break;
+      const column = current % cellsAcross;
+      const row = Math.floor(current / cellsAcross);
+      minColumn = Math.min(minColumn, column);
+      maxColumn = Math.max(maxColumn, column);
+      minRow = Math.min(minRow, row);
+      maxRow = Math.max(maxRow, row);
+      strengthTotal += edgeCells[current];
+      cellCount += 1;
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const nextColumn = column + dx;
+          const nextRow = row + dy;
+          if (
+            nextColumn < 0 ||
+            nextColumn >= cellsAcross ||
+            nextRow < 0 ||
+            nextRow >= cellsDown
+          ) {
+            continue;
+          }
+          const neighbor = nextRow * cellsAcross + nextColumn;
+          if (!visited[neighbor] && edgeCells[neighbor] >= 65) {
+            visited[neighbor] = 1;
+            queue.push(neighbor);
+          }
+        }
+      }
+    }
+
+    regions.push({
+      minX: minColumn * CELL_SIZE,
+      minY: minRow * CELL_SIZE,
+      maxX: Math.min(FRAME_WIDTH, (maxColumn + 1) * CELL_SIZE),
+      maxY: Math.min(FRAME_HEIGHT, (maxRow + 1) * CELL_SIZE),
+      strength: strengthTotal / Math.max(1, cellCount),
+    });
+  }
+
+  const candidates = regions.sort((a, b) => b.strength - a.strength);
+  const selected: EdgeRegion[] = [];
+  for (const candidate of candidates) {
+    const overlaps = selected.some((box) => {
+      const horizontalGap = Math.max(
+        0,
+        Math.max(box.minX - candidate.maxX, candidate.minX - box.maxX),
+      );
+      const verticalGap = Math.max(
+        0,
+        Math.max(box.minY - candidate.maxY, candidate.minY - box.maxY),
+      );
+      return horizontalGap < 16 && verticalGap < 16;
+    });
+    if (!overlaps) selected.push(candidate);
+    if (selected.length >= MAX_OBJECT_BOXES) break;
+  }
+
   target.lineWidth = 2;
-  target.font = "11px monospace";
-  for (let cell = 0; cell < edgesPerCell.length; cell += 1) {
-    if (edgesPerCell[cell] < 55) continue;
-    const x = (cell % cellsAcross) * CELL_SIZE;
-    const y = Math.floor(cell / cellsAcross) * CELL_SIZE;
-    const color = edgesPerCell[cell] > 170 ? "#ffb300" : "#00e676";
+  target.font = "bold 11px monospace";
+  for (const box of selected) {
+    const width = box.maxX - box.minX;
+    const height = box.maxY - box.minY;
+    const color = "#36ffd2";
     target.strokeStyle = color;
     target.shadowColor = color;
     target.shadowBlur = 9;
-    target.strokeRect(x + 2, y + 2, CELL_SIZE - 4, CELL_SIZE - 4);
+    target.strokeRect(box.minX + 2, box.minY + 2, width - 4, height - 4);
     target.fillStyle = color;
-    target.fillText("EDGE CANDIDATE", x + 3, y + 12);
+    target.fillText(
+      `OBJECT DETECTED • ${Math.round(clamp(78 + box.strength / 12, 0, 98))}%`,
+      box.minX + 4,
+      Math.max(14, box.minY + 13),
+    );
   }
   target.shadowBlur = 0;
 
@@ -206,10 +345,7 @@ export default function CorridorFogGlarePage() {
       }
 
       sourceContext.drawImage(video, 0, 0, FRAME_WIDTH, FRAME_HEIGHT);
-      if (fogPercent > 0) {
-        sourceContext.fillStyle = `rgba(245,248,249,${(fogPercent / 100) * 0.9})`;
-        sourceContext.fillRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
-      }
+      drawFogOverlay(sourceContext, time, fogPercent);
       const contrast = enhanceFrame(sourceContext, outputContext, dehazeStrength);
       if (time - lastTelemetryUpdate > 500) {
         setRawContrast(contrast);

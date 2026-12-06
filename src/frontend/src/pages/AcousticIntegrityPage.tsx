@@ -17,6 +17,7 @@ type AcousticMetrics = {
   densityPct: number;
   centroidHz: number;
   peakHz: number;
+  zeroCrossingRate: number;
   highLowRatio: number;
   lowBandPct: number;
   midBandPct: number;
@@ -35,14 +36,22 @@ type TapResult = AcousticMetrics & {
 };
 
 type ImpactSample = { elapsedMs: number; rms: number };
+type SolidReference = Pick<AcousticMetrics, "centroidHz" | "zeroCrossingRate">;
 
 type SpectralMetrics = Pick<
   AcousticMetrics,
-  "centroidHz" | "peakHz" | "highLowRatio" | "lowBandPct" | "midBandPct" | "highBandPct"
+  | "centroidHz"
+  | "peakHz"
+  | "zeroCrossingRate"
+  | "highLowRatio"
+  | "lowBandPct"
+  | "midBandPct"
+  | "highBandPct"
 >;
 
-const FFT_SIZE = 4096;
-const IMPACT_WINDOW_MS = 120;
+const FFT_SIZE = 2048;
+const CLASSIFICATION_WINDOW_MS = 40;
+const IMPACT_WINDOW_MS = 140;
 const TAP_COOLDOWN_MS = 450;
 const AMBIENT_CALIBRATION_MS = 1500;
 
@@ -89,11 +98,116 @@ function measureSpectrum(
   return {
     centroidHz: totalPower > 0 ? weightedPower / totalPower : 0,
     peakHz,
+    zeroCrossingRate: 0,
     highLowRatio: clamp(high / Math.max(low, Number.EPSILON), 0, 1000),
     lowBandPct: bandTotal > 0 ? (low / bandTotal) * 100 : 0,
     midBandPct: bandTotal > 0 ? (mid / bandTotal) * 100 : 0,
     highBandPct: bandTotal > 0 ? (high / bandTotal) * 100 : 0,
   };
+}
+
+function measureZeroCrossingRate(
+  timeDomain: Float32Array<ArrayBuffer>,
+  sampleRate: number,
+) {
+  const sampleCount = Math.min(
+    timeDomain.length,
+    Math.floor((sampleRate * CLASSIFICATION_WINDOW_MS) / 1000),
+  );
+  const start = timeDomain.length - sampleCount;
+  let crossings = 0;
+  for (let index = start + 1; index < timeDomain.length; index += 1) {
+    if (
+      (timeDomain[index - 1] < 0 && timeDomain[index] >= 0) ||
+      (timeDomain[index - 1] >= 0 && timeDomain[index] < 0)
+    ) {
+      crossings += 1;
+    }
+  }
+  return crossings / Math.max(1, sampleCount - 1);
+}
+
+function hasFastAttack(
+  timeDomain: Float32Array<ArrayBuffer>,
+  sampleRate: number,
+  threshold: number,
+) {
+  const windowSize = Math.max(1, Math.floor(sampleRate * 0.005));
+  const analysisLength = Math.floor((sampleRate * 45) / 1000);
+  const start = Math.max(0, timeDomain.length - analysisLength);
+  const windowRms: number[] = [];
+  for (let windowStart = start; windowStart < timeDomain.length; windowStart += windowSize) {
+    const windowEnd = Math.min(timeDomain.length, windowStart + windowSize);
+    let sumSquares = 0;
+    for (let index = windowStart; index < windowEnd; index += 1) {
+      sumSquares += timeDomain[index] ** 2;
+    }
+    windowRms.push(Math.sqrt(sumSquares / Math.max(1, windowEnd - windowStart)));
+  }
+
+  for (let index = 1; index < windowRms.length; index += 1) {
+    if (windowRms[index - 1] > threshold || windowRms[index] <= threshold) {
+      continue;
+    }
+    let peakWindow = index;
+    const attackEnd = Math.min(windowRms.length, index + 4);
+    for (let candidate = index + 1; candidate < attackEnd; candidate += 1) {
+      if (windowRms[candidate] > windowRms[peakWindow]) peakWindow = candidate;
+    }
+    if (peakWindow - index <= 3 && windowRms[peakWindow] > threshold) return true;
+  }
+  return false;
+}
+
+function classifyImpact(
+  zeroCrossingRate: number,
+  centroidHz: number,
+  solidReference: SolidReference | null,
+): TapKind {
+  if (solidReference) {
+    const zcrTolerance = Math.max(0.035, solidReference.zeroCrossingRate * 0.35);
+    const centroidTolerance = Math.max(350, solidReference.centroidHz * 0.25);
+    if (
+      Math.abs(zeroCrossingRate - solidReference.zeroCrossingRate) <=
+        zcrTolerance &&
+      Math.abs(centroidHz - solidReference.centroidHz) <= centroidTolerance
+    ) {
+      return "solid";
+    }
+  }
+  if (zeroCrossingRate > 0.14 && centroidHz > 1300) return "solid";
+  if (zeroCrossingRate <= 0.14 && centroidHz < 900) return "hollow";
+  return "inconclusive";
+}
+
+function isPercussiveImpact(
+  samples: ImpactSample[],
+  peakRms: number,
+  noiseFloor: number,
+  sensitivity: number,
+  fastAttack: boolean,
+) {
+  if (
+    !fastAttack ||
+    peakRms <= noiseFloor * sensitivity ||
+    peakRms <= 0
+  ) {
+    return false;
+  }
+  const halfPeakEnergy = peakRms ** 2 * 0.5;
+  let consecutiveBelowThresholdSamples = 0;
+  for (const sample of samples) {
+    if (sample.elapsedMs <= 0 || sample.elapsedMs > IMPACT_WINDOW_MS) {
+      continue;
+    }
+    if (sample.rms ** 2 <= halfPeakEnergy) {
+      consecutiveBelowThresholdSamples += 1;
+      if (consecutiveBelowThresholdSamples >= 2) return true;
+    } else {
+      consecutiveBelowThresholdSamples = 0;
+    }
+  }
+  return false;
 }
 
 function calculateDecay(samples: ImpactSample[], peakRms: number) {
@@ -112,7 +226,7 @@ function createMetrics(
   if (type === "solid") {
     return {
       ...spectral,
-      densityPct: 96,
+      densityPct: 95,
       decayMs,
       qScore: clamp(Math.round((decayMs / IMPACT_WINDOW_MS) * 100), 0, 100),
       velocityMps: 4320,
@@ -122,7 +236,7 @@ function createMetrics(
   if (type === "hollow") {
     return {
       ...spectral,
-      densityPct: 42,
+      densityPct: 41,
       decayMs,
       qScore: clamp(Math.round((decayMs / IMPACT_WINDOW_MS) * 100), 0, 100),
       velocityMps: 2180,
@@ -141,9 +255,10 @@ function createMetrics(
 
 const DEMO_METRICS: Record<"solid" | "hollow", AcousticMetrics> = {
   solid: {
-    densityPct: 96,
+    densityPct: 95,
     centroidHz: 2840,
     peakHz: 2840,
+    zeroCrossingRate: 0.2,
     highLowRatio: 2.8,
     lowBandPct: 18,
     midBandPct: 32,
@@ -154,9 +269,10 @@ const DEMO_METRICS: Record<"solid" | "hollow", AcousticMetrics> = {
     concreteGrade: "M40 / M45 equivalent screening estimate",
   },
   hollow: {
-    densityPct: 42,
+    densityPct: 41,
     centroidHz: 680,
     peakHz: 410,
+    zeroCrossingRate: 0.08,
     highLowRatio: 0.16,
     lowBandPct: 67,
     midBandPct: 23,
@@ -178,6 +294,10 @@ export default function AcousticIntegrityPage() {
   const [sensitivity, setSensitivity] = useState(3.2);
   const [calibrating, setCalibrating] = useState(false);
   const [calibrationComplete, setCalibrationComplete] = useState(false);
+  const [solidReference, setSolidReference] = useState<SolidReference | null>(
+    null,
+  );
+  const [solidCalibrationPending, setSolidCalibrationPending] = useState(false);
   const [liveRms, setLiveRms] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -193,12 +313,18 @@ export default function AcousticIntegrityPage() {
   const calibrationUntilRef = useRef(0);
   const calibrationSamplesRef = useRef<number[]>([]);
   const initialNoiseSamplesRef = useRef<number[]>([]);
+  const solidReferenceRef = useRef<SolidReference | null>(null);
+  const solidCalibrationPendingRef = useRef(false);
   const captureRef = useRef<{
     startedAt: number;
     peakRms: number;
+    noiseFloor: number;
+    sensitivity: number;
+    fastAttack: boolean;
     samples: ImpactSample[];
     spectrumPower: Float64Array<ArrayBuffer>;
     spectrumFrames: number;
+    zeroCrossingRate: number;
   } | null>(null);
 
   const recordInspection = useCallback(
@@ -348,39 +474,70 @@ export default function AcousticIntegrityPage() {
       if (capture) {
         const elapsedMs = now - capture.startedAt;
         capture.samples.push({ elapsedMs, rms: currentRms });
-        if (elapsedMs <= 20) capture.peakRms = Math.max(capture.peakRms, currentRms);
-        activeAnalyser.getFloatFrequencyData(impactSpectrum);
-        for (let index = 0; index < impactSpectrum.length; index += 1) {
-          const db = impactSpectrum[index];
-          if (Number.isFinite(db) && db > -120) {
-            capture.spectrumPower[index] += 10 ** (db / 10);
-          }
+        if (elapsedMs <= 15 && currentRms > capture.peakRms) {
+          capture.peakRms = currentRms;
         }
-        capture.spectrumFrames += 1;
-        if (elapsedMs >= IMPACT_WINDOW_MS) {
-          const decayMs = calculateDecay(capture.samples, capture.peakRms);
-          const averagedPower = new Float64Array(capture.spectrumPower.length);
-          for (let index = 0; index < averagedPower.length; index += 1) {
-            averagedPower[index] =
-              capture.spectrumPower[index] / Math.max(1, capture.spectrumFrames);
+        if (elapsedMs <= CLASSIFICATION_WINDOW_MS) {
+          activeAnalyser.getFloatFrequencyData(impactSpectrum);
+          for (let index = 0; index < impactSpectrum.length; index += 1) {
+            const db = impactSpectrum[index];
+            if (Number.isFinite(db) && db > -120) {
+              capture.spectrumPower[index] += 10 ** (db / 10);
+            }
           }
-          const spectral = measureSpectrum(
-            averagedPower,
+          capture.spectrumFrames += 1;
+          capture.zeroCrossingRate = measureZeroCrossingRate(
+            timeDomain,
             activeAnalyser.context.sampleRate,
           );
-          const highDominates = spectral.highLowRatio > 1;
-          const lowDominates = spectral.highLowRatio < 1;
-          const type: TapKind =
-            highDominates || decayMs < 55
-              ? "solid"
-              : lowDominates && decayMs >= 55
-                ? "hollow"
-                : "inconclusive";
-          recordInspection(
-            type,
-            createMetrics(type, spectral, decayMs),
-            "microphone",
+        }
+        if (elapsedMs >= IMPACT_WINDOW_MS) {
+          const validImpact = isPercussiveImpact(
+            capture.samples,
+            capture.peakRms,
+            capture.noiseFloor,
+            capture.sensitivity,
+            capture.fastAttack,
           );
+          if (validImpact) {
+            const decayMs = calculateDecay(capture.samples, capture.peakRms);
+            const averagedPower = new Float64Array(capture.spectrumPower.length);
+            for (let index = 0; index < averagedPower.length; index += 1) {
+              averagedPower[index] =
+                capture.spectrumPower[index] /
+                Math.max(1, capture.spectrumFrames);
+            }
+            const spectral = measureSpectrum(
+              averagedPower,
+              activeAnalyser.context.sampleRate,
+            );
+            spectral.zeroCrossingRate = capture.zeroCrossingRate;
+
+            if (solidCalibrationPendingRef.current) {
+              const reference = {
+                centroidHz: spectral.centroidHz,
+                zeroCrossingRate: spectral.zeroCrossingRate,
+              };
+              solidReferenceRef.current = reference;
+              setSolidReference(reference);
+              solidCalibrationPendingRef.current = false;
+              setSolidCalibrationPending(false);
+              toast.success("Solid reference calibrated", {
+                description: `100% SOLID baseline · ZCR ${reference.zeroCrossingRate.toFixed(3)} · centroid ${Math.round(reference.centroidHz)} Hz`,
+              });
+            } else {
+              const type = classifyImpact(
+                spectral.zeroCrossingRate,
+                spectral.centroidHz,
+                solidReferenceRef.current,
+              );
+              recordInspection(
+                type,
+                createMetrics(type, spectral, decayMs),
+                "microphone",
+              );
+            }
+          }
           captureRef.current = null;
         }
       } else if (
@@ -394,9 +551,20 @@ export default function AcousticIntegrityPage() {
         const nextCapture = {
           startedAt: now,
           peakRms: currentRms,
+          noiseFloor: noiseFloorRef.current,
+          sensitivity: sensitivityRef.current,
+          fastAttack: hasFastAttack(
+            timeDomain,
+            activeAnalyser.context.sampleRate,
+            noiseFloorRef.current * sensitivityRef.current,
+          ),
           samples: [{ elapsedMs: 0, rms: currentRms }],
           spectrumPower: new Float64Array(activeAnalyser.frequencyBinCount),
           spectrumFrames: 0,
+          zeroCrossingRate: measureZeroCrossingRate(
+            timeDomain,
+            activeAnalyser.context.sampleRate,
+          ),
         };
         activeAnalyser.getFloatFrequencyData(impactSpectrum);
         for (let index = 0; index < impactSpectrum.length; index += 1) {
@@ -515,6 +683,8 @@ export default function AcousticIntegrityPage() {
     analyserRef.current = null;
     captureRef.current = null;
     calibrationUntilRef.current = 0;
+    solidCalibrationPendingRef.current = false;
+    setSolidCalibrationPending(false);
     const audioContext = audioContextRef.current;
     audioContextRef.current = null;
     if (audioContext && audioContext.state !== "closed") await audioContext.close();
@@ -535,6 +705,17 @@ export default function AcousticIntegrityPage() {
     setCalibrationComplete(false);
   }
 
+  function calibrateSolidReference() {
+    if (!microphoneActive) {
+      toast.warning("Start the microphone before calibrating a solid reference.");
+      return;
+    }
+    solidCalibrationPendingRef.current = true;
+    captureRef.current = null;
+    setSolidCalibrationPending(true);
+    toast.info("Tap your solid desk surface once to record the reference.");
+  }
+
   function recordDemo(type: "solid" | "hollow") {
     recordInspection(type, DEMO_METRICS[type], "simulation");
   }
@@ -545,6 +726,7 @@ export default function AcousticIntegrityPage() {
       densityPct: 0,
       centroidHz: 0,
       peakHz: 0,
+      zeroCrossingRate: 0,
       highLowRatio: 0,
       lowBandPct: 0,
       midBandPct: 0,
@@ -611,7 +793,7 @@ export default function AcousticIntegrityPage() {
           <div>
             <h2 className="text-sm font-semibold text-white">Impact-Echo Analyzer</h2>
             <p className="mt-0.5 text-[9px] text-gray-500">
-              Web Audio API · FFT {FFT_SIZE} · 120 ms impact window · browser-local processing
+              Web Audio API · FFT {FFT_SIZE} · 40 ms classification window · 140 ms transient window · browser-local processing
             </p>
           </div>
           <span className="flex items-center gap-2 text-[9px] text-gray-400">
@@ -674,12 +856,32 @@ export default function AcousticIntegrityPage() {
               <span className="text-center text-[9px] text-gray-500">
                 {calibrating ? "Keep the site quiet for 1.5 seconds" : "Rolling baseline updates during quiet moments"}
               </span>
+              <button
+                type="button"
+                onClick={calibrateSolidReference}
+                disabled={!microphoneActive || solidCalibrationPending}
+                className="btn-secondary min-h-9 px-3 text-[10px] disabled:opacity-50"
+              >
+                {solidCalibrationPending
+                  ? "Tap desk to calibrate…"
+                  : "Calibrate Solid Reference"}
+              </button>
+              <span className="text-center text-[9px] text-gray-500">
+                {solidReference
+                  ? `100% SOLID baseline · ZCR ${solidReference.zeroCrossingRate.toFixed(3)} · ${Math.round(solidReference.centroidHz)} Hz centroid`
+                  : "Record one tap on a known solid surface"}
+              </span>
             </div>
           </div>
         </div>
       </section>
 
-      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+        <MetricCard
+          label="Zero-Crossing Rate"
+          value={latestResult ? latestResult.zeroCrossingRate.toFixed(3) : "—"}
+          hint="Time-domain tap signature · first 40 ms"
+        />
         <MetricCard
           label="Dominant Resonance"
           value={displayedMetrics.peakHz ? `${Math.round(displayedMetrics.peakHz).toLocaleString()} Hz` : "—"}
@@ -731,7 +933,7 @@ export default function AcousticIntegrityPage() {
         </div>
         <p className="mt-2 text-[9px] text-gray-500">
           High-to-low energy ratio: {latestResult ? latestResult.highLowRatio.toFixed(2) : "—"}×
-          · classification also evaluates transient RT20 decay.
+          · classification uses first-40 ms ZCR + spectral centroid.
         </p>
       </section>
 
@@ -780,6 +982,7 @@ export default function AcousticIntegrityPage() {
           </h2>
           <p className="mt-1 text-[10px]">
             Peak {Math.round(latestResult.peakHz)} Hz · centroid {Math.round(latestResult.centroidHz)} Hz ·
+            ZCR {latestResult.zeroCrossingRate.toFixed(3)} ·
             decay {latestResult.decayMs} ms · {latestResult.velocityMps || "—"} m/s equivalent ·
             {latestResult.concreteGrade}
           </p>
@@ -813,7 +1016,7 @@ export default function AcousticIntegrityPage() {
                     {new Date(entry.timestamp).toLocaleString("en-IN")} · {entry.source} · grade {entry.concreteGrade}
                   </p>
                   <p className="mt-1 text-[9px] text-gray-400">
-                    Peak {Math.round(entry.peakHz)} Hz · decay {entry.decayMs} ms · {entry.velocityMps || "—"} m/s ·
+                    Peak {Math.round(entry.peakHz)} Hz · ZCR {entry.zeroCrossingRate.toFixed(3)} · decay {entry.decayMs} ms · {entry.velocityMps || "—"} m/s ·
                     bands L/M/H {entry.lowBandPct.toFixed(0)}/{entry.midBandPct.toFixed(0)}/{entry.highBandPct.toFixed(0)}%
                   </p>
                 </div>

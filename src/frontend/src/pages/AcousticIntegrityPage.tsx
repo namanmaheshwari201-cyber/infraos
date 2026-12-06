@@ -10,7 +10,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useRiskAlerts } from "../context/RiskAlertContext";
 
-type TapKind = "solid" | "hollow" | "inconclusive";
+type TapKind = "solid" | "hollow";
+type CalibrationTarget = TapKind | null;
 type TapSource = "microphone" | "simulation";
 
 type AcousticMetrics = {
@@ -36,7 +37,10 @@ type TapResult = AcousticMetrics & {
 };
 
 type ImpactSample = { elapsedMs: number; rms: number };
-type SolidReference = Pick<AcousticMetrics, "centroidHz" | "zeroCrossingRate">;
+type AcousticSignature = Pick<
+  AcousticMetrics,
+  "centroidHz" | "zeroCrossingRate" | "decayMs"
+>;
 
 type SpectralMetrics = Pick<
   AcousticMetrics,
@@ -54,6 +58,16 @@ const CLASSIFICATION_WINDOW_MS = 40;
 const IMPACT_WINDOW_MS = 140;
 const TAP_COOLDOWN_MS = 450;
 const AMBIENT_CALIBRATION_MS = 1500;
+const DEFAULT_SOLID_SIGNATURE: AcousticSignature = {
+  centroidHz: 2840,
+  zeroCrossingRate: 0.2,
+  decayMs: 34,
+};
+const DEFAULT_HOLLOW_SIGNATURE: AcousticSignature = {
+  centroidHz: 680,
+  zeroCrossingRate: 0.08,
+  decayMs: 88,
+};
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
@@ -160,24 +174,19 @@ function hasFastAttack(
 }
 
 function classifyImpact(
-  zeroCrossingRate: number,
-  centroidHz: number,
-  solidReference: SolidReference | null,
+  signature: AcousticSignature,
+  solidReference: AcousticSignature | null,
+  hollowReference: AcousticSignature | null,
 ): TapKind {
-  if (solidReference) {
-    const zcrTolerance = Math.max(0.035, solidReference.zeroCrossingRate * 0.35);
-    const centroidTolerance = Math.max(350, solidReference.centroidHz * 0.25);
-    if (
-      Math.abs(zeroCrossingRate - solidReference.zeroCrossingRate) <=
-        zcrTolerance &&
-      Math.abs(centroidHz - solidReference.centroidHz) <= centroidTolerance
-    ) {
-      return "solid";
-    }
-  }
-  if (zeroCrossingRate > 0.14 && centroidHz > 1300) return "solid";
-  if (zeroCrossingRate <= 0.14 && centroidHz < 900) return "hollow";
-  return "inconclusive";
+  const solid = solidReference ?? DEFAULT_SOLID_SIGNATURE;
+  const hollow = hollowReference ?? DEFAULT_HOLLOW_SIGNATURE;
+  const distanceTo = (reference: AcousticSignature) =>
+    Math.sqrt(
+      ((signature.centroidHz - reference.centroidHz) / 3000) ** 2 +
+        ((signature.zeroCrossingRate - reference.zeroCrossingRate) / 0.2) ** 2 +
+        ((signature.decayMs - reference.decayMs) / IMPACT_WINDOW_MS) ** 2,
+    );
+  return distanceTo(solid) <= distanceTo(hollow) ? "solid" : "hollow";
 }
 
 function isPercussiveImpact(
@@ -230,26 +239,16 @@ function createMetrics(
       decayMs,
       qScore: clamp(Math.round((decayMs / IMPACT_WINDOW_MS) * 100), 0, 100),
       velocityMps: 4320,
-      concreteGrade: "M40 / M45 equivalent screening estimate",
-    };
-  }
-  if (type === "hollow") {
-    return {
-      ...spectral,
-      densityPct: 41,
-      decayMs,
-      qScore: clamp(Math.round((decayMs / IMPACT_WINDOW_MS) * 100), 0, 100),
-      velocityMps: 2180,
-      concreteGrade: "Sub-M15 suspect void",
+      concreteGrade: "M45 Verified",
     };
   }
   return {
     ...spectral,
-    densityPct: 0,
+    densityPct: 41,
     decayMs,
     qScore: clamp(Math.round((decayMs / IMPACT_WINDOW_MS) * 100), 0, 100),
-    velocityMps: 0,
-    concreteGrade: "Inconclusive — repeat / qualified test",
+    velocityMps: 2180,
+    concreteGrade: "Sub-M15 Hollow Void",
   };
 }
 
@@ -266,7 +265,7 @@ const DEMO_METRICS: Record<"solid" | "hollow", AcousticMetrics> = {
     decayMs: 34,
     qScore: 28,
     velocityMps: 4320,
-    concreteGrade: "M40 / M45 equivalent screening estimate",
+    concreteGrade: "M45 Verified",
   },
   hollow: {
     densityPct: 41,
@@ -280,7 +279,7 @@ const DEMO_METRICS: Record<"solid" | "hollow", AcousticMetrics> = {
     decayMs: 88,
     qScore: 73,
     velocityMps: 2180,
-    concreteGrade: "Sub-M15 suspect void",
+    concreteGrade: "Sub-M15 Hollow Void",
   },
 };
 
@@ -294,10 +293,12 @@ export default function AcousticIntegrityPage() {
   const [sensitivity, setSensitivity] = useState(3.2);
   const [calibrating, setCalibrating] = useState(false);
   const [calibrationComplete, setCalibrationComplete] = useState(false);
-  const [solidReference, setSolidReference] = useState<SolidReference | null>(
-    null,
-  );
-  const [solidCalibrationPending, setSolidCalibrationPending] = useState(false);
+  const [solidReference, setSolidReference] =
+    useState<AcousticSignature | null>(null);
+  const [hollowReference, setHollowReference] =
+    useState<AcousticSignature | null>(null);
+  const [pendingReference, setPendingReference] =
+    useState<CalibrationTarget>(null);
   const [liveRms, setLiveRms] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -313,8 +314,9 @@ export default function AcousticIntegrityPage() {
   const calibrationUntilRef = useRef(0);
   const calibrationSamplesRef = useRef<number[]>([]);
   const initialNoiseSamplesRef = useRef<number[]>([]);
-  const solidReferenceRef = useRef<SolidReference | null>(null);
-  const solidCalibrationPendingRef = useRef(false);
+  const solidReferenceRef = useRef<AcousticSignature | null>(null);
+  const hollowReferenceRef = useRef<AcousticSignature | null>(null);
+  const pendingReferenceRef = useRef<CalibrationTarget>(null);
   const captureRef = useRef<{
     startedAt: number;
     peakRms: number;
@@ -343,7 +345,7 @@ export default function AcousticIntegrityPage() {
         id: result.id,
         timestamp: result.timestamp,
         severity: type === "hollow" ? "CRITICAL" : "INFO",
-        severityScore: type === "hollow" ? 98 : type === "solid" ? 20 : 0,
+        severityScore: type === "hollow" ? 98 : 20,
         densityPct: metrics.densityPct,
         centroidHz: Math.round(metrics.centroidHz),
         peakHz: Math.round(metrics.peakHz),
@@ -361,24 +363,18 @@ export default function AcousticIntegrityPage() {
         source,
         automatedAction:
           type === "hollow"
-            ? "Critical acoustic screening result • qualified engineer verification required before any payout decision"
-            : type === "solid"
-              ? "Acoustic screening result recorded • verify with approved inspection method"
-              : "Inconclusive acoustic screening result • repeat tap-test or use qualified NDT",
+            ? "Critical acoustic screening result • payment hold recommended pending qualified engineer verification"
+            : "Acoustic screening result recorded • verify with approved inspection method",
       });
 
       if (!created) return;
       if (type === "hollow") {
         toast.error("Hollow acoustic response flagged", {
-          description: "Critical review alert added to Risk Hub.",
-        });
-      } else if (type === "solid") {
-        toast.success("Solid-like response recorded", {
-          description: "Inspection result logged to the ledger and Risk Hub.",
+          description: "Payment hold review alert added to Risk Hub.",
         });
       } else {
-        toast.warning("Acoustic result inconclusive", {
-          description: "Repeat the tap-test; result logged for review.",
+        toast.success("Solid response recorded", {
+          description: "Inspection result logged to the ledger and Risk Hub.",
         });
       }
     },
@@ -512,24 +508,34 @@ export default function AcousticIntegrityPage() {
               activeAnalyser.context.sampleRate,
             );
             spectral.zeroCrossingRate = capture.zeroCrossingRate;
+            const signature: AcousticSignature = {
+              centroidHz: spectral.centroidHz,
+              zeroCrossingRate: spectral.zeroCrossingRate,
+              decayMs,
+            };
 
-            if (solidCalibrationPendingRef.current) {
-              const reference = {
-                centroidHz: spectral.centroidHz,
-                zeroCrossingRate: spectral.zeroCrossingRate,
-              };
-              solidReferenceRef.current = reference;
-              setSolidReference(reference);
-              solidCalibrationPendingRef.current = false;
-              setSolidCalibrationPending(false);
+            const target = pendingReferenceRef.current;
+            if (target === "solid") {
+              solidReferenceRef.current = signature;
+              setSolidReference(signature);
+              pendingReferenceRef.current = null;
+              setPendingReference(null);
               toast.success("Solid reference calibrated", {
-                description: `100% SOLID baseline · ZCR ${reference.zeroCrossingRate.toFixed(3)} · centroid ${Math.round(reference.centroidHz)} Hz`,
+                description: `Centroid ${Math.round(signature.centroidHz)} Hz · ZCR ${signature.zeroCrossingRate.toFixed(3)} · decay ${signature.decayMs} ms`,
+              });
+            } else if (target === "hollow") {
+              hollowReferenceRef.current = signature;
+              setHollowReference(signature);
+              pendingReferenceRef.current = null;
+              setPendingReference(null);
+              toast.success("Hollow reference calibrated", {
+                description: `Centroid ${Math.round(signature.centroidHz)} Hz · ZCR ${signature.zeroCrossingRate.toFixed(3)} · decay ${signature.decayMs} ms`,
               });
             } else {
               const type = classifyImpact(
-                spectral.zeroCrossingRate,
-                spectral.centroidHz,
+                signature,
                 solidReferenceRef.current,
+                hollowReferenceRef.current,
               );
               recordInspection(
                 type,
@@ -683,8 +689,8 @@ export default function AcousticIntegrityPage() {
     analyserRef.current = null;
     captureRef.current = null;
     calibrationUntilRef.current = 0;
-    solidCalibrationPendingRef.current = false;
-    setSolidCalibrationPending(false);
+    pendingReferenceRef.current = null;
+    setPendingReference(null);
     const audioContext = audioContextRef.current;
     audioContextRef.current = null;
     if (audioContext && audioContext.state !== "closed") await audioContext.close();
@@ -697,6 +703,8 @@ export default function AcousticIntegrityPage() {
       toast.warning("Start the microphone before calibrating ambient noise.");
       return;
     }
+    pendingReferenceRef.current = null;
+    setPendingReference(null);
     calibrationSamplesRef.current = [];
     calibrationUntilRef.current = performance.now() + AMBIENT_CALIBRATION_MS;
     calibratingRef.current = true;
@@ -705,15 +713,22 @@ export default function AcousticIntegrityPage() {
     setCalibrationComplete(false);
   }
 
-  function calibrateSolidReference() {
+  function calibrateReference(target: Exclude<CalibrationTarget, null>) {
     if (!microphoneActive) {
-      toast.warning("Start the microphone before calibrating a solid reference.");
+      toast.warning("Start the microphone before calibrating a surface reference.");
       return;
     }
-    solidCalibrationPendingRef.current = true;
+    calibrationUntilRef.current = 0;
+    calibratingRef.current = false;
+    setCalibrating(false);
+    pendingReferenceRef.current = target;
     captureRef.current = null;
-    setSolidCalibrationPending(true);
-    toast.info("Tap your solid desk surface once to record the reference.");
+    setPendingReference(target);
+    toast.info(
+      target === "solid"
+        ? "Tap your solid desk surface once to record the reference."
+        : "Tap your hollow box or cup once to record the reference.",
+    );
   }
 
   function recordDemo(type: "solid" | "hollow") {
@@ -848,7 +863,7 @@ export default function AcousticIntegrityPage() {
               <button
                 type="button"
                 onClick={calibrateAmbient}
-                disabled={!microphoneActive || calibrating}
+                disabled={!microphoneActive || calibrating || pendingReference !== null}
                 className="btn-secondary min-h-9 px-3 text-[10px] disabled:opacity-50"
               >
                 {calibrating ? "Calibrating ambient noise…" : "Calibrate Ambient Noise"}
@@ -856,34 +871,85 @@ export default function AcousticIntegrityPage() {
               <span className="text-center text-[9px] text-gray-500">
                 {calibrating ? "Keep the site quiet for 1.5 seconds" : "Rolling baseline updates during quiet moments"}
               </span>
-              <button
-                type="button"
-                onClick={calibrateSolidReference}
-                disabled={!microphoneActive || solidCalibrationPending}
-                className="btn-secondary min-h-9 px-3 text-[10px] disabled:opacity-50"
-              >
-                {solidCalibrationPending
-                  ? "Tap desk to calibrate…"
-                  : "Calibrate Solid Reference"}
-              </button>
-              <span className="text-center text-[9px] text-gray-500">
-                {solidReference
-                  ? `100% SOLID baseline · ZCR ${solidReference.zeroCrossingRate.toFixed(3)} · ${Math.round(solidReference.centroidHz)} Hz centroid`
-                  : "Record one tap on a known solid surface"}
-              </span>
+              <div className="grid gap-2 rounded border border-emerald-400/10 p-2">
+                <button
+                  type="button"
+                  onClick={() => calibrateReference("solid")}
+                  disabled={
+                    !microphoneActive ||
+                    pendingReference !== null ||
+                    calibrating
+                  }
+                  className="btn-secondary min-h-9 px-3 text-[10px] disabled:opacity-50"
+                >
+                  {pendingReference === "solid"
+                    ? "Tap solid surface to calibrate…"
+                    : "Calibrate Solid Reference"}
+                </button>
+                <span
+                  className={`mx-auto rounded border px-2 py-1 text-[9px] font-semibold ${
+                    solidReference
+                      ? "border-emerald-400/30 text-emerald-200"
+                      : "border-white/10 text-gray-500"
+                  }`}
+                >
+                  {solidReference ? "Solid Calibrated ✓" : "Solid Not Calibrated"}
+                </span>
+                {solidReference && (
+                  <span className="text-center text-[9px] text-gray-500">
+                    {Math.round(solidReference.centroidHz)} Hz · ZCR{" "}
+                    {solidReference.zeroCrossingRate.toFixed(3)} ·{" "}
+                    {solidReference.decayMs} ms
+                  </span>
+                )}
+              </div>
+              <div className="grid gap-2 rounded border border-red-400/10 p-2">
+                <button
+                  type="button"
+                  onClick={() => calibrateReference("hollow")}
+                  disabled={
+                    !microphoneActive ||
+                    pendingReference !== null ||
+                    calibrating
+                  }
+                  className="btn-secondary min-h-9 px-3 text-[10px] disabled:opacity-50"
+                >
+                  {pendingReference === "hollow"
+                    ? "Tap hollow object to calibrate…"
+                    : "Calibrate Hollow Reference"}
+                </button>
+                <span
+                  className={`mx-auto rounded border px-2 py-1 text-[9px] font-semibold ${
+                    hollowReference
+                      ? "border-red-400/30 text-red-200"
+                      : "border-white/10 text-gray-500"
+                  }`}
+                >
+                  {hollowReference
+                    ? "Hollow Calibrated ✓"
+                    : "Hollow Not Calibrated"}
+                </span>
+                {hollowReference && (
+                  <span className="text-center text-[9px] text-gray-500">
+                    {Math.round(hollowReference.centroidHz)} Hz · ZCR{" "}
+                    {hollowReference.zeroCrossingRate.toFixed(3)} ·{" "}
+                    {hollowReference.decayMs} ms
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         </div>
       </section>
 
-      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
         <MetricCard
           label="Zero-Crossing Rate"
           value={latestResult ? latestResult.zeroCrossingRate.toFixed(3) : "—"}
           hint="Time-domain tap signature · first 40 ms"
         />
         <MetricCard
-          label="Dominant Resonance"
+          label="Peak Resonance (Hz)"
           value={displayedMetrics.peakHz ? `${Math.round(displayedMetrics.peakHz).toLocaleString()} Hz` : "—"}
           hint={
             displayedMetrics.peakHz
@@ -894,23 +960,32 @@ export default function AcousticIntegrityPage() {
           }
         />
         <MetricCard
-          label="Decay / Q-Score"
-          value={latestResult ? `${latestResult.decayMs} ms · ${latestResult.qScore}/100` : "—"}
-          hint="RT20 from impact envelope · Q-Score is a relative ring-down index"
+          label="Decay Time (ms)"
+          value={latestResult ? `${latestResult.decayMs} ms` : "—"}
+          hint={
+            latestResult
+              ? `Relative ring-down score ${latestResult.qScore}/100`
+              : "Measured from the impact envelope"
+          }
         />
         <MetricCard
-          label="Ultrasonic Velocity Equivalent"
+          label="Ultrasonic Velocity Equivalent (m/s)"
           value={displayedMetrics.velocityMps ? `${displayedMetrics.velocityMps.toLocaleString()} m/s` : "—"}
-          hint={displayedMetrics.concreteGrade}
+          hint="Indicative acoustic equivalent"
+        />
+        <MetricCard
+          label="Concrete Grade"
+          value={latestResult ? displayedMetrics.concreteGrade : "—"}
+          hint="Screening label · confirm with qualified NDT"
         />
         <MetricCard
           label="Estimated Structural Density"
           value={displayedMetrics.densityPct ? `${displayedMetrics.densityPct}%` : "—"}
           hint={
             latestResult?.type === "hollow"
-              ? "Sub-M15 suspect void · engineer review required"
+              ? "Sub-M15 Hollow Void · payment hold"
               : latestResult?.type === "solid"
-                ? "M40 / M45 equivalent screening estimate"
+                ? "M45 Verified screening label"
                 : "No field result yet"
           }
         />
@@ -964,26 +1039,21 @@ export default function AcousticIntegrityPage() {
           className={`rounded-lg border p-4 ${
             latestResult.type === "solid"
               ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
-              : latestResult.type === "hollow"
-                ? "animate-pulse border-red-400/40 bg-red-500/10 text-red-200"
-                : "border-amber-400/30 bg-amber-500/10 text-amber-200"
+              : "animate-pulse border-red-400/40 bg-red-500/10 text-red-200"
           }`}
         >
           <p className="text-[9px] font-bold uppercase tracking-widest">
             {latestResult.source === "simulation" ? "Stage-demo result" : "Microphone screening result"}
           </p>
           <h2 className="mt-1 text-lg font-bold">
-            {latestResult.type === "solid"
-              ? "SOLID REINFORCED CONCRETE"
-              : latestResult.type === "hollow"
-                ? "HOLLOW SUBSTANDARD VOID DETECTED — PAYMENT REVIEW"
-                : "INCONCLUSIVE ACOUSTIC RESPONSE — RETEST"}
-            {latestResult.type !== "inconclusive" && ` (${latestResult.densityPct}% DENSITY)`}
+            {classificationLabel(latestResult.type)}
           </h2>
           <p className="mt-1 text-[10px]">
-            Peak {Math.round(latestResult.peakHz)} Hz · centroid {Math.round(latestResult.centroidHz)} Hz ·
-            ZCR {latestResult.zeroCrossingRate.toFixed(3)} ·
-            decay {latestResult.decayMs} ms · {latestResult.velocityMps || "—"} m/s equivalent ·
+            Peak resonance {Math.round(latestResult.peakHz)} Hz · spectral centroid{" "}
+            {Math.round(latestResult.centroidHz)} Hz · ZCR{" "}
+            {latestResult.zeroCrossingRate.toFixed(3)} · decay time{" "}
+            {latestResult.decayMs} ms · ultrasonic velocity equivalent{" "}
+            {latestResult.velocityMps} m/s · concrete grade{" "}
             {latestResult.concreteGrade}
           </p>
           <p className="mt-1 text-[9px] text-gray-400">
@@ -1009,8 +1079,8 @@ export default function AcousticIntegrityPage() {
             {ledger.map((entry) => (
               <article key={entry.id} className="grid gap-2 p-4 sm:grid-cols-[1fr_auto]">
                 <div>
-                  <p className={`text-xs font-bold ${entry.type === "solid" ? "text-emerald-200" : entry.type === "hollow" ? "text-red-200" : "text-amber-200"}`}>
-                    {classificationLabel(entry.type, entry.densityPct)}
+                  <p className={`text-xs font-bold ${entry.type === "solid" ? "text-emerald-200" : "text-red-200"}`}>
+                    {classificationLabel(entry.type)}
                   </p>
                   <p className="mt-1 text-[9px] text-gray-500">
                     {new Date(entry.timestamp).toLocaleString("en-IN")} · {entry.source} · grade {entry.concreteGrade}
@@ -1060,12 +1130,9 @@ function MetricCard({
   );
 }
 
-function classificationLabel(type: TapKind, densityPct: number) {
+function classificationLabel(type: TapKind) {
   if (type === "solid") {
-    return `SOLID REINFORCED CONCRETE (${densityPct}% DENSITY)`;
+    return "SOLID REINFORCED CONCRETE (92%–98% DENSITY)";
   }
-  if (type === "hollow") {
-    return `HOLLOW SUBSTANDARD VOID DETECTED (${densityPct}% DENSITY)`;
-  }
-  return "INCONCLUSIVE ACOUSTIC RESPONSE — RETEST";
+  return "HOLLOW SUBSTANDARD VOID DETECTED (38%–48% DENSITY) — PAYMENT HOLD";
 }

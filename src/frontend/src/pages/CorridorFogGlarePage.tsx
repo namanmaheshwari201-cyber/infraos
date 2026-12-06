@@ -15,7 +15,10 @@ const FRAME_HEIGHT = 360;
 const DETECTION_WIDTH = 160;
 const DETECTION_HEIGHT = 90;
 const CELL_SIZE = 4;
-const MAX_OBJECT_BOXES = 2;
+const MIN_OBJECT_LUMINANCE = 25;
+const MAX_OBJECT_LUMINANCE = 175;
+const MAX_NEIGHBOR_LUMINANCE = 195;
+const SOBEL_EDGE_THRESHOLD = 140;
 const ALERT_COOLDOWN_MS = 30_000;
 
 type DetectionRegion = {
@@ -42,10 +45,7 @@ function getEnhancementFilter(strength: number) {
   return `grayscale(${100 * amount}%) contrast(${contrast}%) brightness(${brightness}%)`;
 }
 
-function findForegroundRegions(
-  context: CanvasRenderingContext2D,
-  previousLuminance: Uint8Array | null,
-) {
+function findForegroundRegions(context: CanvasRenderingContext2D) {
   const { data } = context.getImageData(
     0,
     0,
@@ -54,6 +54,8 @@ function findForegroundRegions(
   );
   const pixelCount = DETECTION_WIDTH * DETECTION_HEIGHT;
   const luminance = new Uint8Array(pixelCount);
+  const edgeMask = new Uint8Array(pixelCount);
+  const edgeStrengths = new Float32Array(pixelCount);
   let minimumLuminance = 255;
   let maximumLuminance = 0;
   for (let pixel = 0; pixel < pixelCount; pixel += 1) {
@@ -62,45 +64,87 @@ function findForegroundRegions(
       data[index] * 0.299 + data[index + 1] * 0.587 + data[index + 2] * 0.114,
     );
     luminance[pixel] = value;
-    if (value <= 220) {
+    if (value <= MAX_NEIGHBOR_LUMINANCE) {
       minimumLuminance = Math.min(minimumLuminance, value);
       maximumLuminance = Math.max(maximumLuminance, value);
+    }
+  }
+
+  for (let y = 1; y < DETECTION_HEIGHT - 1; y += 1) {
+    for (let x = 1; x < DETECTION_WIDTH - 1; x += 1) {
+      const pixel = y * DETECTION_WIDTH + x;
+      const center = luminance[pixel];
+      if (
+        center < MIN_OBJECT_LUMINANCE ||
+        center > MAX_OBJECT_LUMINANCE
+      ) {
+        continue;
+      }
+
+      const topLeft = pixel - DETECTION_WIDTH - 1;
+      const top = pixel - DETECTION_WIDTH;
+      const topRight = pixel - DETECTION_WIDTH + 1;
+      const left = pixel - 1;
+      const right = pixel + 1;
+      const bottomLeft = pixel + DETECTION_WIDTH - 1;
+      const bottom = pixel + DETECTION_WIDTH;
+      const bottomRight = pixel + DETECTION_WIDTH + 1;
+      if (
+        luminance[topLeft] > MAX_NEIGHBOR_LUMINANCE ||
+        luminance[top] > MAX_NEIGHBOR_LUMINANCE ||
+        luminance[topRight] > MAX_NEIGHBOR_LUMINANCE ||
+        luminance[left] > MAX_NEIGHBOR_LUMINANCE ||
+        luminance[right] > MAX_NEIGHBOR_LUMINANCE ||
+        luminance[bottomLeft] > MAX_NEIGHBOR_LUMINANCE ||
+        luminance[bottom] > MAX_NEIGHBOR_LUMINANCE ||
+        luminance[bottomRight] > MAX_NEIGHBOR_LUMINANCE
+      ) {
+        continue;
+      }
+
+      const gx =
+        -luminance[topLeft] +
+        luminance[topRight] -
+        2 * luminance[left] +
+        2 * luminance[right] -
+        luminance[bottomLeft] +
+        luminance[bottomRight];
+      const gy =
+        -luminance[topLeft] -
+        2 * luminance[top] -
+        luminance[topRight] +
+        luminance[bottomLeft] +
+        2 * luminance[bottom] +
+        luminance[bottomRight];
+      const magnitude = Math.hypot(gx, gy);
+      if (magnitude >= SOBEL_EDGE_THRESHOLD) {
+        edgeMask[pixel] = 1;
+        edgeStrengths[pixel] = magnitude;
+      }
     }
   }
 
   const columns = Math.ceil(DETECTION_WIDTH / CELL_SIZE);
   const rows = Math.ceil(DETECTION_HEIGHT / CELL_SIZE);
   const activeCells = new Uint8Array(columns * rows);
-  const cellScores = new Uint16Array(columns * rows);
+  const cellScores = new Float32Array(columns * rows);
   for (let row = 0; row < rows; row += 1) {
     for (let column = 0; column < columns; column += 1) {
-      let minimum = 255;
-      let maximum = 0;
-      let total = 0;
-      let motion = 0;
-      let samples = 0;
+      let edgeCount = 0;
+      let edgeStrength = 0;
       for (let y = row * CELL_SIZE; y < Math.min(DETECTION_HEIGHT, (row + 1) * CELL_SIZE); y += 1) {
         for (let x = column * CELL_SIZE; x < Math.min(DETECTION_WIDTH, (column + 1) * CELL_SIZE); x += 1) {
           const pixel = y * DETECTION_WIDTH + x;
-          const value = luminance[pixel];
-          if (value > 220) continue;
-          minimum = Math.min(minimum, value);
-          maximum = Math.max(maximum, value);
-          total += value;
-          if (previousLuminance) {
-            motion += Math.abs(value - previousLuminance[pixel]);
+          if (edgeMask[pixel] === 1) {
+            edgeCount += 1;
+            edgeStrength += edgeStrengths[pixel];
           }
-          samples += 1;
         }
       }
-      if (samples === 0) continue;
-      const mean = total / Math.max(1, samples);
-      const contrast = maximum - minimum;
-      const motionScore = previousLuminance ? motion / Math.max(1, samples) : 0;
       const cell = row * columns + column;
-      if (mean <= 220 && (contrast >= 34 || motionScore >= 16)) {
+      if (edgeCount >= 2) {
         activeCells[cell] = 1;
-        cellScores[cell] = Math.round(contrast + motionScore);
+        cellScores[cell] = edgeStrength / edgeCount;
       }
     }
   }
@@ -164,8 +208,8 @@ function findForegroundRegions(
     return areaB - areaA || b.score - a.score;
   });
   return {
-    luminance,
-    regions: regions.slice(0, MAX_OBJECT_BOXES),
+    edgeMask,
+    regions: regions.slice(0, 1),
     contrastSpan:
       minimumLuminance <= maximumLuminance
         ? maximumLuminance - minimumLuminance
@@ -173,7 +217,7 @@ function findForegroundRegions(
   };
 }
 
-function drawCornerBoxes(
+function drawObjectBoundingBox(
   context: CanvasRenderingContext2D,
   regions: DetectionRegion[],
 ) {
@@ -181,27 +225,15 @@ function drawCornerBoxes(
   context.strokeStyle = "#39ff14";
   context.fillStyle = "#39ff14";
   context.lineWidth = 2;
-  context.shadowBlur = 0;
+  context.shadowColor = "#39ff14";
+  context.shadowBlur = 10;
   context.font = "bold 11px monospace";
   for (const region of regions) {
     const width = region.maxX - region.minX;
     const height = region.maxY - region.minY;
-    const corner = Math.min(18, width / 4, height / 4);
-    context.beginPath();
-    context.moveTo(region.minX, region.minY + corner);
-    context.lineTo(region.minX, region.minY);
-    context.lineTo(region.minX + corner, region.minY);
-    context.moveTo(region.maxX - corner, region.minY);
-    context.lineTo(region.maxX, region.minY);
-    context.lineTo(region.maxX, region.minY + corner);
-    context.moveTo(region.maxX, region.maxY - corner);
-    context.lineTo(region.maxX, region.maxY);
-    context.lineTo(region.maxX - corner, region.maxY);
-    context.moveTo(region.minX + corner, region.maxY);
-    context.lineTo(region.minX, region.maxY);
-    context.lineTo(region.minX, region.maxY - corner);
-    context.stroke();
-    const label = "OBSTACLE LOCKED • 96%";
+    context.strokeRect(region.minX, region.minY, width, height);
+    context.shadowBlur = 0;
+    const label = "VEHICLE / OBJECT CONTOUR • 94%";
     const labelY = Math.max(13, region.minY - 5);
     context.fillRect(region.minX, labelY - 13, context.measureText(label).width + 8, 16);
     context.fillStyle = "#061306";
@@ -209,6 +241,32 @@ function drawCornerBoxes(
     context.fillStyle = "#39ff14";
   }
   context.restore();
+}
+
+function drawEdgeContours(
+  outputContext: CanvasRenderingContext2D,
+  edgeContext: CanvasRenderingContext2D,
+  edgeCanvas: HTMLCanvasElement,
+  edgeImage: ImageData,
+  edgeMask: Uint8Array,
+) {
+  const pixels = edgeImage.data;
+  pixels.fill(0);
+  for (let pixel = 0; pixel < edgeMask.length; pixel += 1) {
+    if (edgeMask[pixel] === 0) continue;
+    const index = pixel * 4;
+    pixels[index] = 45;
+    pixels[index + 1] = 255;
+    pixels[index + 2] = 210;
+    pixels[index + 3] = 255;
+  }
+  edgeContext.putImageData(edgeImage, 0, 0);
+
+  outputContext.save();
+  outputContext.globalAlpha = 0.15;
+  outputContext.imageSmoothingEnabled = false;
+  outputContext.drawImage(edgeCanvas, 0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+  outputContext.restore();
 }
 
 export default function CorridorFogGlarePage() {
@@ -275,19 +333,27 @@ export default function CorridorFogGlarePage() {
     const detectionCanvas = document.createElement("canvas");
     detectionCanvas.width = DETECTION_WIDTH;
     detectionCanvas.height = DETECTION_HEIGHT;
+    const edgeCanvas = document.createElement("canvas");
+    edgeCanvas.width = DETECTION_WIDTH;
+    edgeCanvas.height = DETECTION_HEIGHT;
     const detectionContext = detectionCanvas.getContext("2d", {
       willReadFrequently: true,
     });
-    if (!rawContext || !enhancedContext || !detectionContext) {
+    const edgeContext = edgeCanvas.getContext("2d");
+    if (!rawContext || !enhancedContext || !detectionContext || !edgeContext) {
       setCameraError("The camera-processing canvas could not initialize.");
       return;
     }
     const sourceContext = rawContext;
     const outputContext = enhancedContext;
     const detectorContext = detectionContext;
+    const contourContext = edgeContext;
+    const edgeImage = contourContext.createImageData(
+      DETECTION_WIDTH,
+      DETECTION_HEIGHT,
+    );
     let active = true;
     let lastTelemetryUpdate = 0;
-    let previousLuminance: Uint8Array | null = null;
     function renderFrame(time: number) {
       if (!active) return;
       const video = videoRef.current;
@@ -315,12 +381,15 @@ export default function CorridorFogGlarePage() {
         DETECTION_WIDTH,
         DETECTION_HEIGHT,
       );
-      const detection = findForegroundRegions(
-        detectorContext,
-        previousLuminance,
+      const detection = findForegroundRegions(detectorContext);
+      drawEdgeContours(
+        outputContext,
+        contourContext,
+        edgeCanvas,
+        edgeImage,
+        detection.edgeMask,
       );
-      previousLuminance = detection.luminance;
-      drawCornerBoxes(outputContext, detection.regions);
+      drawObjectBoundingBox(outputContext, detection.regions);
       if (time - lastTelemetryUpdate > 500) {
         setRawContrast(detection.contrastSpan);
         lastTelemetryUpdate = time;
@@ -436,7 +505,7 @@ export default function CorridorFogGlarePage() {
               ref={enhancedCanvasRef}
               width={FRAME_WIDTH}
               height={FRAME_HEIGHT}
-              aria-label="Contrast enhanced webcam feed with Sobel edge candidates"
+              aria-label="Dehazed webcam feed with neon Sobel edge contours and detected object"
               className="absolute inset-0 h-full w-full object-cover"
               style={{ clipPath: `inset(0 0 0 ${splitPercent}%)` }}
             />

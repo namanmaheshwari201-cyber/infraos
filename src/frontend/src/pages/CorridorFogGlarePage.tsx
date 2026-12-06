@@ -19,7 +19,12 @@ const MIN_OBJECT_LUMINANCE = 25;
 const MAX_OBJECT_LUMINANCE = 175;
 const MAX_NEIGHBOR_LUMINANCE = 195;
 const SOBEL_EDGE_THRESHOLD = 140;
+const MIN_FOREGROUND_AREA = 0.08;
+const BOX_SMOOTHING_ALPHA = 0.18;
+const BOX_HOLD_FRAMES = 8;
 const ALERT_COOLDOWN_MS = 30_000;
+
+type FeedMode = "offline" | "webcam" | "demo";
 
 type DetectionRegion = {
   minX: number;
@@ -45,7 +50,10 @@ function getEnhancementFilter(strength: number) {
   return `grayscale(${100 * amount}%) contrast(${contrast}%) brightness(${brightness}%)`;
 }
 
-function findForegroundRegions(context: CanvasRenderingContext2D) {
+function findForegroundRegions(
+  context: CanvasRenderingContext2D,
+  backgroundBaseline: Uint8Array | null,
+) {
   const { data } = context.getImageData(
     0,
     0,
@@ -135,7 +143,11 @@ function findForegroundRegions(context: CanvasRenderingContext2D) {
       for (let y = row * CELL_SIZE; y < Math.min(DETECTION_HEIGHT, (row + 1) * CELL_SIZE); y += 1) {
         for (let x = column * CELL_SIZE; x < Math.min(DETECTION_WIDTH, (column + 1) * CELL_SIZE); x += 1) {
           const pixel = y * DETECTION_WIDTH + x;
-          if (edgeMask[pixel] === 1) {
+          if (
+            edgeMask[pixel] === 1 &&
+            backgroundBaseline &&
+            Math.abs(luminance[pixel] - backgroundBaseline[pixel]) >= 18
+          ) {
             edgeCount += 1;
             edgeStrength += edgeStrengths[pixel];
           }
@@ -192,7 +204,7 @@ function findForegroundRegions(context: CanvasRenderingContext2D) {
         }
       }
     }
-    if (cellCount < 4) continue;
+    if (cellCount / activeCells.length < MIN_FOREGROUND_AREA) continue;
     regions.push({
       minX: (minColumn * CELL_SIZE * FRAME_WIDTH) / DETECTION_WIDTH,
       minY: (minRow * CELL_SIZE * FRAME_HEIGHT) / DETECTION_HEIGHT,
@@ -202,12 +214,25 @@ function findForegroundRegions(context: CanvasRenderingContext2D) {
     });
   }
 
+  const centerX = FRAME_WIDTH / 2;
+  const centerY = FRAME_HEIGHT / 2;
+  const frameDiagonal = Math.hypot(centerX, centerY);
   regions.sort((a, b) => {
-    const areaA = (a.maxX - a.minX) * (a.maxY - a.minY);
-    const areaB = (b.maxX - b.minX) * (b.maxY - b.minY);
-    return areaB - areaA || b.score - a.score;
+    const lockScore = (region: DetectionRegion) => {
+      const width = region.maxX - region.minX;
+      const height = region.maxY - region.minY;
+      const area = (width * height) / (FRAME_WIDTH * FRAME_HEIGHT);
+      const distanceFromCenter =
+        Math.hypot(
+          (region.minX + region.maxX) / 2 - centerX,
+          (region.minY + region.maxY) / 2 - centerY,
+        ) / frameDiagonal;
+      return area * 0.65 + (1 - distanceFromCenter) * 0.35;
+    };
+    return lockScore(b) - lockScore(a);
   });
   return {
+    luminance,
     edgeMask,
     regions: regions.slice(0, 1),
     contrastSpan:
@@ -219,7 +244,8 @@ function findForegroundRegions(context: CanvasRenderingContext2D) {
 
 function drawObjectBoundingBox(
   context: CanvasRenderingContext2D,
-  regions: DetectionRegion[],
+  region: DetectionRegion | null,
+  label: string,
 ) {
   context.save();
   context.strokeStyle = "#39ff14";
@@ -228,19 +254,136 @@ function drawObjectBoundingBox(
   context.shadowColor = "#39ff14";
   context.shadowBlur = 10;
   context.font = "bold 11px monospace";
-  for (const region of regions) {
+  if (region) {
     const width = region.maxX - region.minX;
     const height = region.maxY - region.minY;
     context.strokeRect(region.minX, region.minY, width, height);
     context.shadowBlur = 0;
-    const label = "VEHICLE / OBJECT CONTOUR • 94%";
     const labelY = Math.max(13, region.minY - 5);
-    context.fillRect(region.minX, labelY - 13, context.measureText(label).width + 8, 16);
+    const labelX = Math.min(
+      region.minX,
+      FRAME_WIDTH - context.measureText(label).width - 8,
+    );
+    context.fillRect(labelX, labelY - 13, context.measureText(label).width + 8, 16);
     context.fillStyle = "#061306";
-    context.fillText(label, region.minX + 4, labelY - 1);
-    context.fillStyle = "#39ff14";
+    context.fillText(label, labelX + 4, labelY - 1);
+  } else {
+    context.shadowBlur = 0;
+    context.fillStyle = "rgba(4, 18, 19, 0.78)";
+    context.fillRect(12, 12, 206, 22);
+    context.fillStyle = "#9fffe0";
+    context.fillText("SCANNING CORRIDOR • CLEAR", 20, 27);
   }
   context.restore();
+}
+
+function drawHighwayScene(context: CanvasRenderingContext2D) {
+  const sky = context.createLinearGradient(0, 0, 0, FRAME_HEIGHT);
+  sky.addColorStop(0, "#07131c");
+  sky.addColorStop(0.58, "#273943");
+  sky.addColorStop(1, "#10191c");
+  context.fillStyle = sky;
+  context.fillRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+
+  context.fillStyle = "#33423c";
+  context.beginPath();
+  context.moveTo(0, 195);
+  context.lineTo(110, 142);
+  context.lineTo(238, 193);
+  context.lineTo(365, 150);
+  context.lineTo(520, 195);
+  context.lineTo(FRAME_WIDTH, 160);
+  context.lineTo(FRAME_WIDTH, 240);
+  context.lineTo(0, 240);
+  context.fill();
+
+  const road = context.createLinearGradient(0, 190, 0, FRAME_HEIGHT);
+  road.addColorStop(0, "#303b3e");
+  road.addColorStop(1, "#080d10");
+  context.fillStyle = road;
+  context.beginPath();
+  context.moveTo(226, 190);
+  context.lineTo(418, 190);
+  context.lineTo(FRAME_WIDTH, FRAME_HEIGHT);
+  context.lineTo(0, FRAME_HEIGHT);
+  context.closePath();
+  context.fill();
+
+  context.strokeStyle = "rgba(215, 229, 218, 0.72)";
+  context.lineWidth = 2;
+  for (const laneX of [294, 360, 426]) {
+    context.beginPath();
+    context.moveTo(320 + (laneX - 360) * 0.34, 196);
+    context.lineTo(laneX, FRAME_HEIGHT);
+    context.stroke();
+  }
+  context.strokeStyle = "#e3c86b";
+  context.lineWidth = 4;
+  context.setLineDash([18, 13]);
+  context.beginPath();
+  context.moveTo(320, 198);
+  context.lineTo(320, FRAME_HEIGHT);
+  context.stroke();
+  context.setLineDash([]);
+
+  context.fillStyle = "#d3d9d4";
+  context.fillRect(398, 145, 105, 68);
+  context.fillStyle = "#aebbb7";
+  context.fillRect(410, 132, 74, 20);
+  context.fillStyle = "#29343a";
+  context.fillRect(421, 139, 23, 16);
+  context.fillRect(451, 139, 23, 16);
+  context.fillStyle = "#111a1e";
+  context.fillRect(410, 202, 25, 16);
+  context.fillRect(469, 202, 25, 16);
+  context.fillStyle = "#f3ca63";
+  context.fillRect(398, 184, 7, 8);
+  context.fillRect(496, 184, 7, 8);
+
+  context.fillStyle = "#d0a64f";
+  context.beginPath();
+  context.moveTo(60, 275);
+  context.lineTo(205, 258);
+  context.lineTo(212, 286);
+  context.lineTo(66, 306);
+  context.closePath();
+  context.fill();
+  context.strokeStyle = "#263033";
+  context.lineWidth = 6;
+  for (let x = 82; x < 203; x += 32) {
+    context.beginPath();
+    context.moveTo(x, 271 - (x - 60) * 0.12);
+    context.lineTo(x + 11, 298 - (x - 60) * 0.12);
+    context.stroke();
+  }
+
+  context.fillStyle = "rgba(224, 239, 239, 0.55)";
+  context.beginPath();
+  context.ellipse(315, 195, 220, 22, 0, 0, Math.PI * 2);
+  context.fill();
+}
+
+function smoothRegion(
+  previous: DetectionRegion | null,
+  target: DetectionRegion,
+): DetectionRegion {
+  if (!previous) return target;
+  const previousWidth = previous.maxX - previous.minX;
+  const previousHeight = previous.maxY - previous.minY;
+  const targetWidth = target.maxX - target.minX;
+  const targetHeight = target.maxY - target.minY;
+  const alpha = BOX_SMOOTHING_ALPHA;
+  const minX = previous.minX * (1 - alpha) + target.minX * alpha;
+  const minY = previous.minY * (1 - alpha) + target.minY * alpha;
+  const width = previousWidth * (1 - alpha) + targetWidth * alpha;
+  const height = previousHeight * (1 - alpha) + targetHeight * alpha;
+  return {
+    minX,
+    minY,
+    maxX: minX + width,
+    maxY: minY + height,
+    score: target.score,
+  };
 }
 
 function drawEdgeContours(
@@ -271,7 +414,8 @@ function drawEdgeContours(
 
 export default function CorridorFogGlarePage() {
   const { addFogGlareIncident } = useRiskAlerts();
-  const [cameraActive, setCameraActive] = useState(false);
+  const [feedMode, setFeedMode] = useState<FeedMode>("offline");
+  const cameraActive = feedMode !== "offline";
   const [fogPercent, setFogPercent] = useState(0);
   const [dehazeStrength, setDehazeStrength] = useState(100);
   const [splitPercent, setSplitPercent] = useState(50);
@@ -283,6 +427,10 @@ export default function CorridorFogGlarePage() {
   const enhancedCanvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef<number | null>(null);
   const lastAlertAtRef = useRef(0);
+  const backgroundBaselineRef = useRef<Uint8Array | null>(null);
+  const recalibrateBaselineRef = useRef(false);
+  const smoothedRegionRef = useRef<DetectionRegion | null>(null);
+  const missingRegionFramesRef = useRef(0);
 
   const pushVisibilityAlert = useCallback(() => {
     const now = Date.now();
@@ -314,7 +462,7 @@ export default function CorridorFogGlarePage() {
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!cameraActive || !video || !streamRef.current) return;
+    if (feedMode !== "webcam" || !video || !streamRef.current) return;
     video.srcObject = streamRef.current;
     void video.play().catch((error: unknown) => {
       const message =
@@ -322,7 +470,7 @@ export default function CorridorFogGlarePage() {
       setCameraError(message);
       toast.error("Webcam preview could not start.", { description: message });
     });
-  }, [cameraActive]);
+  }, [feedMode]);
 
   useEffect(() => {
     if (!cameraActive) return;
@@ -336,11 +484,21 @@ export default function CorridorFogGlarePage() {
     const edgeCanvas = document.createElement("canvas");
     edgeCanvas.width = DETECTION_WIDTH;
     edgeCanvas.height = DETECTION_HEIGHT;
+    const demoCanvas = document.createElement("canvas");
+    demoCanvas.width = FRAME_WIDTH;
+    demoCanvas.height = FRAME_HEIGHT;
+    const demoContext = demoCanvas.getContext("2d");
     const detectionContext = detectionCanvas.getContext("2d", {
       willReadFrequently: true,
     });
     const edgeContext = edgeCanvas.getContext("2d");
-    if (!rawContext || !enhancedContext || !detectionContext || !edgeContext) {
+    if (
+      !rawContext ||
+      !enhancedContext ||
+      !detectionContext ||
+      !edgeContext ||
+      !demoContext
+    ) {
       setCameraError("The camera-processing canvas could not initialize.");
       return;
     }
@@ -348,6 +506,7 @@ export default function CorridorFogGlarePage() {
     const outputContext = enhancedContext;
     const detectorContext = detectionContext;
     const contourContext = edgeContext;
+    const sceneContext = demoContext;
     const edgeImage = contourContext.createImageData(
       DETECTION_WIDTH,
       DETECTION_HEIGHT,
@@ -358,30 +517,66 @@ export default function CorridorFogGlarePage() {
       if (!active) return;
       const video = videoRef.current;
       if (
-        !video ||
-        video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
-        video.videoWidth === 0
+        feedMode === "webcam" &&
+        (!video ||
+          video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+          video.videoWidth === 0)
       ) {
         frameRef.current = requestAnimationFrame(renderFrame);
         return;
       }
 
-      sourceContext.filter = "none";
-      sourceContext.drawImage(video, 0, 0, FRAME_WIDTH, FRAME_HEIGHT);
-      drawFogOverlay(sourceContext, fogPercent);
+      if (feedMode === "demo") {
+        sceneContext.clearRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+        drawHighwayScene(sceneContext);
+        sourceContext.clearRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+        sourceContext.drawImage(demoCanvas, 0, 0);
+        drawFogOverlay(sourceContext, 86);
+        outputContext.clearRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+        outputContext.filter = "grayscale(100%) contrast(195%) brightness(84%)";
+        outputContext.drawImage(demoCanvas, 0, 0);
+        outputContext.filter = "none";
+        detectorContext.clearRect(0, 0, DETECTION_WIDTH, DETECTION_HEIGHT);
+        detectorContext.drawImage(
+          demoCanvas,
+          0,
+          0,
+          DETECTION_WIDTH,
+          DETECTION_HEIGHT,
+        );
+      } else if (video) {
+        sourceContext.filter = "none";
+        sourceContext.drawImage(video, 0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+        drawFogOverlay(sourceContext, fogPercent);
 
-      outputContext.filter = getEnhancementFilter(dehazeStrength);
-      outputContext.drawImage(video, 0, 0, FRAME_WIDTH, FRAME_HEIGHT);
-      outputContext.filter = "none";
+        outputContext.filter = getEnhancementFilter(dehazeStrength);
+        outputContext.drawImage(video, 0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+        outputContext.filter = "none";
 
-      detectorContext.drawImage(
-        video,
-        0,
-        0,
-        DETECTION_WIDTH,
-        DETECTION_HEIGHT,
+        detectorContext.drawImage(
+          video,
+          0,
+          0,
+          DETECTION_WIDTH,
+          DETECTION_HEIGHT,
+        );
+      }
+
+      const recaptureBackground =
+        feedMode === "webcam" &&
+        (backgroundBaselineRef.current === null ||
+          recalibrateBaselineRef.current);
+      const detection = findForegroundRegions(
+        detectorContext,
+        feedMode === "demo" ? null : backgroundBaselineRef.current,
       );
-      const detection = findForegroundRegions(detectorContext);
+      if (recaptureBackground) {
+        backgroundBaselineRef.current = detection.luminance;
+        recalibrateBaselineRef.current = false;
+        detection.regions = [];
+        smoothedRegionRef.current = null;
+        missingRegionFramesRef.current = 0;
+      }
       drawEdgeContours(
         outputContext,
         contourContext,
@@ -389,7 +584,34 @@ export default function CorridorFogGlarePage() {
         edgeImage,
         detection.edgeMask,
       );
-      drawObjectBoundingBox(outputContext, detection.regions);
+      let lockedRegion: DetectionRegion | null = null;
+      let lockLabel = "VEHICLE / OBJECT CONTOUR • 94%";
+      if (feedMode === "demo") {
+        lockedRegion = {
+          minX: 386,
+          minY: 126,
+          maxX: 516,
+          maxY: 236,
+          score: 1,
+        };
+        lockLabel = "STALLED VEHICLE • 142m AHEAD • VMS ALERT SENT";
+      } else {
+        const target = detection.regions[0];
+        if (target) {
+          smoothedRegionRef.current = smoothRegion(
+            smoothedRegionRef.current,
+            target,
+          );
+          missingRegionFramesRef.current = 0;
+        } else {
+          missingRegionFramesRef.current += 1;
+          if (missingRegionFramesRef.current > BOX_HOLD_FRAMES) {
+            smoothedRegionRef.current = null;
+          }
+        }
+        lockedRegion = smoothedRegionRef.current;
+      }
+      drawObjectBoundingBox(outputContext, lockedRegion, lockLabel);
       if (time - lastTelemetryUpdate > 500) {
         setRawContrast(detection.contrastSpan);
         lastTelemetryUpdate = time;
@@ -405,7 +627,7 @@ export default function CorridorFogGlarePage() {
         frameRef.current = null;
       }
     };
-  }, [cameraActive, dehazeStrength, fogPercent]);
+  }, [cameraActive, dehazeStrength, feedMode, fogPercent]);
 
   useEffect(
     () => () => {
@@ -424,7 +646,11 @@ export default function CorridorFogGlarePage() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
       streamRef.current = stream;
-      setCameraActive(true);
+      backgroundBaselineRef.current = null;
+      recalibrateBaselineRef.current = false;
+      smoothedRegionRef.current = null;
+      missingRegionFramesRef.current = 0;
+      setFeedMode("webcam");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Camera access was denied.";
       setCameraError(message);
@@ -436,7 +662,30 @@ export default function CorridorFogGlarePage() {
     for (const track of streamRef.current?.getTracks() ?? []) track.stop();
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
-    setCameraActive(false);
+    backgroundBaselineRef.current = null;
+    smoothedRegionRef.current = null;
+    missingRegionFramesRef.current = 0;
+    setFeedMode("offline");
+  }
+
+  function startHighwayDemo() {
+    for (const track of streamRef.current?.getTracks() ?? []) track.stop();
+    streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+    backgroundBaselineRef.current = null;
+    smoothedRegionRef.current = null;
+    missingRegionFramesRef.current = 0;
+    setFogPercent(86);
+    setCameraError(null);
+    setFeedMode("demo");
+  }
+
+  function recalibrateBackground() {
+    if (feedMode !== "webcam") return;
+    recalibrateBaselineRef.current = true;
+    toast.info("Background recalibration started", {
+      description: "Keep the camera view clear for a moment.",
+    });
   }
 
   return (
@@ -473,22 +722,52 @@ export default function CorridorFogGlarePage() {
               Original video on both halves · local monochrome AI preview · video remains in this browser
             </p>
           </div>
-          {cameraActive ? (
-            <button type="button" onClick={stopWebcam} className="btn-secondary inline-flex min-h-10 items-center gap-2 px-3 text-xs">
-              <EyeOff size={13} />
-              Stop webcam
-            </button>
-          ) : (
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={() => void startWebcam()}
-              className="btn-primary inline-flex min-h-10 items-center gap-2 px-3 text-xs"
+              disabled={feedMode === "webcam"}
+              className="btn-primary inline-flex min-h-10 items-center gap-2 px-3 text-xs disabled:opacity-50"
               data-ocid="fog_glare.webcam.start"
             >
               <Camera size={13} />
-              Start laptop / phone webcam
+              Live Webcam
             </button>
-          )}
+            <button
+              type="button"
+              onClick={() =>
+                feedMode === "demo" ? stopWebcam() : startHighwayDemo()
+              }
+              aria-pressed={feedMode === "demo"}
+              className={`btn-secondary inline-flex min-h-10 items-center gap-2 px-3 text-xs ${
+                feedMode === "demo" ? "border-emerald-400/40 text-emerald-200" : ""
+              }`}
+              data-ocid="fog_glare.demo.toggle"
+            >
+              <Signal size={13} />
+              NCR Highway Fog Feed
+            </button>
+            {cameraActive && (
+              <button
+                type="button"
+                onClick={stopWebcam}
+                className="btn-secondary inline-flex min-h-10 items-center gap-2 px-3 text-xs"
+              >
+                <EyeOff size={13} />
+                Stop {feedMode === "demo" ? "demo" : "webcam"}
+              </button>
+            )}
+            {feedMode === "webcam" && (
+              <button
+                type="button"
+                onClick={recalibrateBackground}
+                className="btn-secondary inline-flex min-h-10 items-center gap-2 px-3 text-xs"
+                data-ocid="fog_glare.background.recalibrate"
+              >
+                Recalibrate Background
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="p-3">
@@ -521,14 +800,32 @@ export default function CorridorFogGlarePage() {
             )}
             <div className="pointer-events-none absolute left-2 top-2 z-10 rounded border border-white/10 bg-black/75 px-2 py-1">
               <p className="text-[8px] font-bold tracking-widest text-white">
-                RAW GANTRY CAMERA — FOG &amp; GLARE
+                {feedMode === "demo"
+                  ? "NCR EXPRESSWAY SAMPLE · DENSE FOG"
+                  : "RAW GANTRY CAMERA — FOG & GLARE"}
               </p>
             </div>
             <div className="pointer-events-none absolute right-2 top-2 z-10 rounded border border-emerald-300/30 bg-black/75 px-2 py-1 text-right">
               <p className="text-[8px] font-bold tracking-widest text-emerald-200">
-                INFRAOS EDGE AI — DEHAZED &amp; GLARE-SUPPRESSED
+                {feedMode === "demo"
+                  ? "DEHAZED NIGHT VISION · DEMO"
+                  : "INFRAOS EDGE AI — DEHAZED & GLARE-SUPPRESSED"}
               </p>
             </div>
+            {feedMode === "demo" && (
+              <>
+                <div className="pointer-events-none absolute bottom-3 left-2 z-10 rounded border border-white/20 bg-white/80 px-2 py-1">
+                  <p className="text-[9px] font-bold tracking-wide text-slate-900">
+                    VISIBILITY: 14m
+                  </p>
+                </div>
+                <div className="pointer-events-none absolute bottom-3 right-2 z-10 rounded border border-emerald-300/40 bg-black/80 px-2 py-1">
+                  <p className="text-[9px] font-bold tracking-wide text-emerald-200">
+                    STALLED VEHICLE · 142m AHEAD · VMS ALERT SENT
+                  </p>
+                </div>
+              </>
+            )}
             <input
               type="range"
               min="8"

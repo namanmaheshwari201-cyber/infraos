@@ -9,6 +9,8 @@ import {
   Lock,
   Unlock,
   VideoOff,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -16,6 +18,12 @@ import { Slider } from "../components/ui/slider";
 
 const SAMPLE_WIDTH = 160;
 const SAMPLE_HEIGHT = 90;
+const TARGET_LEFT = SAMPLE_WIDTH / 4;
+const TARGET_TOP = SAMPLE_HEIGHT / 4;
+const TARGET_WIDTH = SAMPLE_WIDTH / 2;
+const TARGET_HEIGHT = SAMPLE_HEIGHT / 2;
+const PIXEL_NOISE_FLOOR = 35;
+const REFERENCE_SETTLE_MS = 3000;
 
 interface SafetyAlert {
   id: number;
@@ -63,12 +71,54 @@ function drawCameraFrame(
   );
 }
 
+function getBlurredGrayscale(
+  source: HTMLCanvasElement,
+  blurredCanvas: HTMLCanvasElement,
+): Uint8Array {
+  if (
+    blurredCanvas.width !== SAMPLE_WIDTH ||
+    blurredCanvas.height !== SAMPLE_HEIGHT
+  ) {
+    blurredCanvas.width = SAMPLE_WIDTH;
+    blurredCanvas.height = SAMPLE_HEIGHT;
+  }
+  const context = blurredCanvas.getContext("2d", {
+    willReadFrequently: true,
+  });
+  if (!context)
+    throw new Error("Could not initialize the image comparison canvas.");
+
+  context.clearRect(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+  context.filter = "blur(1.5px)";
+  context.drawImage(source, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+  context.filter = "none";
+
+  const pixels = context.getImageData(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT).data;
+  const grayscale = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
+  for (let pixel = 0; pixel < grayscale.length; pixel += 1) {
+    const offset = pixel * 4;
+    grayscale[pixel] = Math.round(
+      pixels[offset] * 0.299 +
+        pixels[offset + 1] * 0.587 +
+        pixels[offset + 2] * 0.114,
+    );
+  }
+  return grayscale;
+}
+
 export default function LiveSafetyVisionPage() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const sampleCanvasRef = useRef<HTMLCanvasElement>(null);
   const heatmapCanvasRef = useRef<HTMLCanvasElement>(null);
-  const referenceImageRef = useRef<ImageData | null>(null);
+  const blurredCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const referenceImageRef = useRef<Uint8Array | null>(null);
   const animationFrameRef = useRef<number | null>(null);
+  const referenceTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
+    null,
+  );
   const audioContextRef = useRef<AudioContext | null>(null);
   const triggeredRef = useRef(false);
   const lastFrameTimeRef = useRef(0);
@@ -76,8 +126,12 @@ export default function LiveSafetyVisionPage() {
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [audioError, setAudioError] = useState<string | null>(null);
+  const [alarmMuted, setAlarmMuted] = useState(false);
   const [sensitivityMm, setSensitivityMm] = useState(5);
   const [referenceLocked, setReferenceLocked] = useState(false);
+  const [stabilizationCountdown, setStabilizationCountdown] = useState<
+    number | null
+  >(null);
   const [stability, setStability] = useState(100);
   const [changedArea, setChangedArea] = useState(0);
   const [shiftProxy, setShiftProxy] = useState(0);
@@ -111,6 +165,12 @@ export default function LiveSafetyVisionPage() {
       if (animationFrameRef.current !== null) {
         cancelAnimationFrame(animationFrameRef.current);
       }
+      if (referenceTimeoutRef.current !== null) {
+        clearTimeout(referenceTimeoutRef.current);
+      }
+      if (countdownIntervalRef.current !== null) {
+        clearInterval(countdownIntervalRef.current);
+      }
       if (audioContextRef.current) {
         void audioContextRef.current.close();
       }
@@ -119,6 +179,7 @@ export default function LiveSafetyVisionPage() {
   );
 
   const playAlarm = useCallback(() => {
+    if (alarmMuted) return;
     const audioContext = audioContextRef.current;
     if (!audioContext) {
       setAudioError(
@@ -158,7 +219,7 @@ export default function LiveSafetyVisionPage() {
           : "The alarm sound could not play.",
       );
     }
-  }, []);
+  }, [alarmMuted]);
 
   const recordAlert = useCallback(
     (area: number, proxy: number) => {
@@ -187,6 +248,9 @@ export default function LiveSafetyVisionPage() {
     const video = videoRef.current;
     const sampleCanvas = sampleCanvasRef.current;
     const heatmapCanvas = heatmapCanvasRef.current;
+    const blurredCanvas =
+      blurredCanvasRef.current ?? document.createElement("canvas");
+    blurredCanvasRef.current = blurredCanvas;
     const reference = referenceImageRef.current;
     const sampleContext = sampleCanvas?.getContext("2d", {
       willReadFrequently: true,
@@ -203,7 +267,10 @@ export default function LiveSafetyVisionPage() {
       return;
     }
 
-    const pixelThreshold = 10 + (sensitivityMm - 1) * 2.5;
+    const pixelThreshold = Math.max(
+      PIXEL_NOISE_FLOOR,
+      10 + (sensitivityMm - 1) * 2.5,
+    );
     const areaThreshold = 0.35 + (sensitivityMm - 1) * 0.25;
 
     const processFrame = (time: number) => {
@@ -217,42 +284,43 @@ export default function LiveSafetyVisionPage() {
       lastFrameTimeRef.current = time;
 
       drawCameraFrame(video, sampleCanvas, sampleContext);
-      const current = sampleContext.getImageData(
-        0,
-        0,
-        SAMPLE_WIDTH,
-        SAMPLE_HEIGHT,
-      );
+      let current: Uint8Array;
+      try {
+        current = getBlurredGrayscale(sampleCanvas, blurredCanvas);
+      } catch (error) {
+        setCameraError(
+          error instanceof Error
+            ? error.message
+            : "Could not process the webcam image.",
+        );
+        return;
+      }
       const heatmap = heatmapContext.createImageData(
         SAMPLE_WIDTH,
         SAMPLE_HEIGHT,
       );
       let changedPixels = 0;
 
-      for (let pixel = 0; pixel < current.data.length; pixel += 4) {
-        const currentLuma =
-          current.data[pixel] * 0.299 +
-          current.data[pixel + 1] * 0.587 +
-          current.data[pixel + 2] * 0.114;
-        const referenceLuma =
-          reference.data[pixel] * 0.299 +
-          reference.data[pixel + 1] * 0.587 +
-          reference.data[pixel + 2] * 0.114;
-        const difference = Math.abs(currentLuma - referenceLuma);
+      for (let y = TARGET_TOP; y < TARGET_TOP + TARGET_HEIGHT; y += 1) {
+        for (let x = TARGET_LEFT; x < TARGET_LEFT + TARGET_WIDTH; x += 1) {
+          const pixel = y * SAMPLE_WIDTH + x;
+          const difference = Math.abs(current[pixel] - reference[pixel]);
 
-        if (difference > pixelThreshold) {
-          changedPixels += 1;
-          const output =
-            difference > pixelThreshold + 24 ? [255, 40, 20] : [255, 220, 0];
-          heatmap.data[pixel] = output[0];
-          heatmap.data[pixel + 1] = output[1];
-          heatmap.data[pixel + 2] = output[2];
-          heatmap.data[pixel + 3] = 170;
+          if (difference > pixelThreshold) {
+            changedPixels += 1;
+            const offset = pixel * 4;
+            const output =
+              difference > pixelThreshold + 24 ? [255, 40, 20] : [255, 220, 0];
+            heatmap.data[offset] = output[0];
+            heatmap.data[offset + 1] = output[1];
+            heatmap.data[offset + 2] = output[2];
+            heatmap.data[offset + 3] = 170;
+          }
         }
       }
 
       heatmapContext.putImageData(heatmap, 0, 0);
-      const area = (changedPixels / (SAMPLE_WIDTH * SAMPLE_HEIGHT)) * 100;
+      const area = (changedPixels / (TARGET_WIDTH * TARGET_HEIGHT)) * 100;
       const proxy = Math.min(10, (area / areaThreshold) * sensitivityMm);
       setChangedArea(area);
       setShiftProxy(proxy);
@@ -318,6 +386,7 @@ export default function LiveSafetyVisionPage() {
       });
       setStream(cameraStream);
       setReferenceLocked(false);
+      setStabilizationCountdown(null);
       referenceImageRef.current = null;
     } catch (error) {
       setCameraError(
@@ -329,6 +398,15 @@ export default function LiveSafetyVisionPage() {
   }
 
   function stopCamera() {
+    if (referenceTimeoutRef.current !== null) {
+      clearTimeout(referenceTimeoutRef.current);
+      referenceTimeoutRef.current = null;
+    }
+    if (countdownIntervalRef.current !== null) {
+      clearInterval(countdownIntervalRef.current);
+      countdownIntervalRef.current = null;
+    }
+    setStabilizationCountdown(null);
     setStream(null);
     setReferenceLocked(false);
     referenceImageRef.current = null;
@@ -352,20 +430,55 @@ export default function LiveSafetyVisionPage() {
       return;
     }
 
-    drawCameraFrame(video, canvas, context);
-    referenceImageRef.current = context.getImageData(
-      0,
-      0,
-      SAMPLE_WIDTH,
-      SAMPLE_HEIGHT,
-    );
-    triggeredRef.current = false;
-    lastFrameTimeRef.current = 0;
-    setAboveThreshold(false);
-    setChangedArea(0);
-    setShiftProxy(0);
-    setStability(100);
-    setReferenceLocked(true);
+    if (referenceTimeoutRef.current !== null) {
+      clearTimeout(referenceTimeoutRef.current);
+    }
+    if (countdownIntervalRef.current !== null) {
+      clearInterval(countdownIntervalRef.current);
+    }
+
+    setCameraError(null);
+    setReferenceLocked(false);
+    setStabilizationCountdown(3);
+    const deadline = Date.now() + REFERENCE_SETTLE_MS;
+    countdownIntervalRef.current = setInterval(() => {
+      setStabilizationCountdown(
+        Math.max(1, Math.ceil((deadline - Date.now()) / 1000)),
+      );
+    }, 100);
+    referenceTimeoutRef.current = setTimeout(() => {
+      referenceTimeoutRef.current = null;
+      if (countdownIntervalRef.current !== null) {
+        clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
+      }
+
+      try {
+        if (video.videoWidth === 0) {
+          throw new Error("The camera feed is no longer available.");
+        }
+        drawCameraFrame(video, canvas, context);
+        const blurredCanvas =
+          blurredCanvasRef.current ?? document.createElement("canvas");
+        blurredCanvasRef.current = blurredCanvas;
+        referenceImageRef.current = getBlurredGrayscale(canvas, blurredCanvas);
+        triggeredRef.current = false;
+        lastFrameTimeRef.current = 0;
+        setAboveThreshold(false);
+        setChangedArea(0);
+        setShiftProxy(0);
+        setStability(100);
+        setReferenceLocked(true);
+      } catch (error) {
+        setCameraError(
+          error instanceof Error
+            ? error.message
+            : "Could not capture the reference image.",
+        );
+      } finally {
+        setStabilizationCountdown(null);
+      }
+    }, REFERENCE_SETTLE_MS);
   }
 
   const ringColor = aboveThreshold ? "#FF4D4F" : "#00D4FF";
@@ -469,14 +582,31 @@ export default function LiveSafetyVisionPage() {
               height={SAMPLE_HEIGHT}
               className="hidden"
             />
+            {cameraActive && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute left-1/4 top-1/4 flex h-1/2 w-1/2 items-start justify-center border-2 border-dashed border-yellow-300/80"
+              >
+                <span className="-mt-5 rounded bg-black/75 px-2 py-0.5 text-[9px] font-semibold tracking-widest text-yellow-200">
+                  TARGET ZONE
+                </span>
+              </div>
+            )}
             {referenceLocked && (
               <span className="absolute left-3 top-3 flex items-center gap-1.5 rounded bg-black/70 px-2 py-1 text-[10px] font-semibold tracking-wider text-primary">
                 <Lock size={11} /> REFERENCE LOCKED
               </span>
             )}
+            {stabilizationCountdown !== null && (
+              <output className="absolute inset-0 flex items-center justify-center bg-black/45">
+                <span className="rounded border border-yellow-300/50 bg-black/80 px-4 py-3 text-center font-mono text-sm font-bold tracking-wider text-yellow-200">
+                  HOLD STILL · CAPTURING IN {stabilizationCountdown}
+                </span>
+              </output>
+            )}
             {cameraActive && (
               <span className="absolute bottom-3 right-3 rounded bg-black/70 px-2 py-1 font-mono text-[10px] text-gray-300">
-                {SAMPLE_WIDTH} × {SAMPLE_HEIGHT} PX ANALYSIS
+                CENTER 50% TARGET ZONE
               </span>
             )}
           </div>
@@ -488,16 +618,21 @@ export default function LiveSafetyVisionPage() {
                   <button
                     type="button"
                     onClick={lockReference}
+                    disabled={stabilizationCountdown !== null}
                     className="btn-primary inline-flex min-h-11 items-center gap-2 px-4"
                   >
-                    {referenceLocked ? (
+                    {stabilizationCountdown !== null ? (
+                      <Activity size={15} className="animate-pulse" />
+                    ) : referenceLocked ? (
                       <Unlock size={15} />
                     ) : (
                       <Lock size={15} />
                     )}
-                    {referenceLocked
-                      ? "Relock Reference"
-                      : "Lock Reference Structure"}
+                    {stabilizationCountdown !== null
+                      ? `Stabilizing · ${stabilizationCountdown}s`
+                      : referenceLocked
+                        ? "Relock Reference"
+                        : "Lock Reference Structure"}
                   </button>
                   <button
                     type="button"
@@ -505,6 +640,16 @@ export default function LiveSafetyVisionPage() {
                     className="btn-secondary min-h-11 px-4"
                   >
                     Stop camera
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={alarmMuted}
+                    aria-label={alarmMuted ? "Unmute alarm" : "Mute alarm"}
+                    onClick={() => setAlarmMuted((muted) => !muted)}
+                    className="btn-secondary inline-flex min-h-11 items-center gap-2 px-4"
+                  >
+                    {alarmMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+                    Alarm {alarmMuted ? "Muted" : "On"}
                   </button>
                 </>
               ) : (

@@ -316,7 +316,11 @@ FY2023-24,33.8 km/day
           hour: "2-digit",
           minute: "2-digit",
         }),
-        severity: "critical" as const,
+        severity:
+          incident.kind === "acoustic-integrity" &&
+          incident.severity === "INFO"
+            ? ("low" as const)
+            : ("critical" as const),
         to: "/app/risk-hub" as const,
       };
     }),

@@ -568,7 +568,7 @@ export default function RiskHubPage() {
         >
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-bold uppercase tracking-wider text-red-300">
-              Live Field Incidents · Critical Priority
+              Live Field Incidents · Risk &amp; Inspection
             </h2>
             <span className="text-[10px] text-gray-500">
               Shared live feed · {incidents.length} incident
@@ -619,8 +619,15 @@ export default function RiskHubPage() {
                 )}
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="badge-critical">
-                      CRITICAL · {incident.severityScore}/100
+                    <span
+                      className={
+                        incident.kind === "acoustic-integrity" &&
+                        incident.severity === "INFO"
+                          ? "badge-low"
+                          : "badge-critical"
+                      }
+                    >
+                      {incident.severity} · {incident.severityScore}/100
                     </span>
                     <span
                       className="rounded px-2 py-0.5 text-[9px] font-bold uppercase"
@@ -674,7 +681,7 @@ export default function RiskHubPage() {
                       : incident.kind === "fog-glare"
                         ? `Visibility at alert: ${incident.visibilityMeters}m · VMS ${incident.vmsWarning}`
                         : incident.kind === "acoustic-integrity"
-                          ? `Hollow response: ${incident.densityPct}% density · spectral centroid ${incident.centroidHz} Hz`
+                          ? `${incident.classification} response: ${incident.densityPct}% density · peak ${incident.peakHz} Hz · decay ${incident.decayMs} ms`
                         : `Measured micro-shift: ${incident.measuredShiftMm.toFixed(1)} mm`}
                   </p>
                   {incident.kind === "satellite-encroachment" && (
@@ -690,8 +697,13 @@ export default function RiskHubPage() {
                   )}
                   {incident.kind === "acoustic-integrity" && (
                     <p className="mt-1 text-[10px] text-amber-200">
-                      Milestone payout: {incident.milestonePayout} · qualified
-                      structural inspection required
+                    Milestone payout: {incident.milestonePayout} ·{" "}
+                    {incident.concreteGrade} · {incident.velocityMps || "—"} m/s
+                    equivalent · RT20 {incident.decayMs} ms · Q-index{" "}
+                    {incident.qScore}/100 · L/M/H{" "}
+                    {incident.lowBandPct.toFixed(0)}/
+                    {incident.midBandPct.toFixed(0)}/
+                    {incident.highBandPct.toFixed(0)}% · qualified inspection required
                     </p>
                   )}
                   <p className="mt-1 text-[10px] text-gray-300">

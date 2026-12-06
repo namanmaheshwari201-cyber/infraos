@@ -64,10 +64,20 @@ export interface AcousticIntegrityIncident {
   kind: "acoustic-integrity";
   id: string;
   timestamp: string;
-  severity: "CRITICAL";
+  severity: "CRITICAL" | "INFO";
   severityScore: number;
   densityPct: number;
   centroidHz: number;
+  peakHz: number;
+  decayMs: number;
+  qScore: number;
+  highLowRatio: number;
+  lowBandPct: number;
+  midBandPct: number;
+  highBandPct: number;
+  velocityMps: number;
+  concreteGrade: string;
+  classification: "solid" | "hollow" | "inconclusive";
   project: string;
   milestonePayout: string;
   source: "microphone" | "simulation";
@@ -178,10 +188,22 @@ function isRiskIncident(value: unknown): value is RiskIncident {
     return (
       typeof incident.id === "string" &&
       typeof incident.timestamp === "string" &&
-      incident.severity === "CRITICAL" &&
+      (incident.severity === "CRITICAL" || incident.severity === "INFO") &&
       typeof incident.severityScore === "number" &&
       typeof incident.densityPct === "number" &&
       typeof incident.centroidHz === "number" &&
+      typeof incident.peakHz === "number" &&
+      typeof incident.decayMs === "number" &&
+      typeof incident.qScore === "number" &&
+      typeof incident.highLowRatio === "number" &&
+      typeof incident.lowBandPct === "number" &&
+      typeof incident.midBandPct === "number" &&
+      typeof incident.highBandPct === "number" &&
+      typeof incident.velocityMps === "number" &&
+      typeof incident.concreteGrade === "string" &&
+      (incident.classification === "solid" ||
+        incident.classification === "hollow" ||
+        incident.classification === "inconclusive") &&
       typeof incident.project === "string" &&
       typeof incident.milestonePayout === "string" &&
       (incident.source === "microphone" || incident.source === "simulation") &&

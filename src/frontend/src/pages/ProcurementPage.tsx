@@ -24,7 +24,7 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
-import { useCallback, useRef, useState } from "react";
+import { useState } from "react";
 import {
   Bar,
   BarChart,
@@ -36,6 +36,7 @@ import {
   YAxis,
 } from "recharts";
 import { toast } from "sonner";
+import TenderDocumentAnalyzer from "../components/TenderDocumentAnalyzer";
 import { useOrg } from "../context/OrgContext";
 import { GEM_DATA, MATERIAL_COSTS, getOrgData } from "../data/orgData";
 
@@ -47,7 +48,6 @@ type TenderStatus =
   | "Open"
   | "Awarded"
   | "Red Flag";
-type UploadPhase = "idle" | "uploading" | "complete";
 type ClauseTab = "all" | "risk" | "obligations" | "hidden";
 
 interface Tender {
@@ -712,14 +712,6 @@ const FRAUD_ALERTS: FraudAlert[] = [
   },
 ];
 
-const UPLOAD_STEPS = [
-  "Document Upload",
-  "AI Clause Extraction",
-  "BOQ Analysis",
-  "Risk Scoring",
-  "Report Generated",
-];
-
 const STATES = [
   "Andhra Pradesh",
   "Arunachal Pradesh",
@@ -800,210 +792,6 @@ function ScoreBar({
         {score}/100
       </span>
     </div>
-  );
-}
-
-function UploadPanel({
-  phase,
-  step,
-  stepProgress,
-  onDrop,
-  onTrigger,
-}: {
-  phase: UploadPhase;
-  step: number;
-  stepProgress: number;
-  onDrop: (e: React.DragEvent) => void;
-  onTrigger: (e: React.ChangeEvent<HTMLInputElement>) => void;
-}) {
-  const inputRef = useRef<HTMLInputElement>(null);
-  if (phase === "complete") {
-    return (
-      <div
-        className="glass-card p-5 border border-cyan-500/20"
-        style={{ background: "rgba(0,212,255,0.04)" }}
-        data-ocid="procurement.upload.success_state"
-      >
-        <div className="flex items-center gap-3 mb-4">
-          <CheckCircle2 size={18} style={{ color: "#00E676" }} />
-          <span className="font-semibold text-foreground">
-            Analysis Complete — TND-2024-NHA-0891
-          </span>
-          <span className="badge-success ml-auto">Report Ready</span>
-        </div>
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-          {[
-            {
-              label: "Risk Score",
-              value: "78/100",
-              sub: "HIGH RISK",
-              color: "#FF6D00",
-            },
-            {
-              label: "Clauses Extracted",
-              value: "23",
-              sub: "Analyzed",
-              color: "#00D4FF",
-            },
-            {
-              label: "Risk Flags",
-              value: "7",
-              sub: "Flagged",
-              color: "#FFB300",
-            },
-            {
-              label: "BOQ Variance",
-              value: "₹340 Cr",
-              sub: "Over-estimated",
-              color: "#FF3D00",
-            },
-          ].map((m) => (
-            <div
-              key={m.label}
-              className="glass-card p-3 text-center"
-              data-ocid={`procurement.analysis.${m.label.toLowerCase().replace(/ /g, "_")}`}
-            >
-              <div className="text-label mb-1">{m.label}</div>
-              <div
-                className="font-mono font-bold text-lg"
-                style={{ color: m.color }}
-              >
-                {m.value}
-              </div>
-              <div className="text-label mt-0.5" style={{ fontSize: "0.6rem" }}>
-                {m.sub}
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-    );
-  }
-  if (phase === "uploading") {
-    return (
-      <div
-        className="glass-card p-5"
-        data-ocid="procurement.upload.loading_state"
-      >
-        <div className="flex items-center gap-2 mb-4">
-          <Loader2
-            size={14}
-            className="animate-spin"
-            style={{ color: "#00D4FF" }}
-          />
-          <span className="text-sm font-semibold text-foreground">
-            AI Processing Tender Document…
-          </span>
-        </div>
-        <div className="space-y-2.5">
-          {UPLOAD_STEPS.map((s, i) => {
-            const done = i < step;
-            const active = i === step;
-            return (
-              <div key={s} className="flex items-center gap-3">
-                <div
-                  className="w-5 h-5 rounded-full flex items-center justify-center flex-shrink-0"
-                  style={{
-                    background: done
-                      ? "rgba(0,230,118,0.2)"
-                      : active
-                        ? "rgba(0,212,255,0.15)"
-                        : "rgba(255,255,255,0.04)",
-                    border: done
-                      ? "1px solid rgba(0,230,118,0.5)"
-                      : active
-                        ? "1px solid rgba(0,212,255,0.5)"
-                        : "1px solid rgba(255,255,255,0.1)",
-                  }}
-                >
-                  {done ? (
-                    <CheckCircle2 size={11} style={{ color: "#00E676" }} />
-                  ) : active ? (
-                    <Loader2
-                      size={11}
-                      className="animate-spin"
-                      style={{ color: "#00D4FF" }}
-                    />
-                  ) : (
-                    <div
-                      className="w-2 h-2 rounded-full"
-                      style={{ background: "rgba(255,255,255,0.2)" }}
-                    />
-                  )}
-                </div>
-                <span
-                  className="text-xs flex-1"
-                  style={{
-                    color: done
-                      ? "#00E676"
-                      : active
-                        ? "#ffffff"
-                        : "rgba(255,255,255,0.35)",
-                    fontWeight: active ? 600 : 400,
-                  }}
-                >
-                  {s}
-                </span>
-                {active && (
-                  <div className="flex-1 max-w-[120px]">
-                    <div className="progress-bar">
-                      <div
-                        className="progress-fill"
-                        style={{ width: `${stepProgress}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
-                {done && (
-                  <span
-                    className="text-label"
-                    style={{ fontSize: "0.6rem", color: "#00E676" }}
-                  >
-                    Done
-                  </span>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </div>
-    );
-  }
-  return (
-    <label
-      htmlFor="tender-upload-input"
-      className="border-2 border-dashed rounded-lg p-8 flex flex-col items-center justify-center gap-3 cursor-pointer transition-smooth w-full"
-      style={{
-        borderColor: "rgba(0,212,255,0.25)",
-        background: "rgba(0,212,255,0.02)",
-      }}
-      onDrop={onDrop}
-      onDragOver={(e) => e.preventDefault()}
-      data-ocid="procurement.upload.dropzone"
-    >
-      <input
-        id="tender-upload-input"
-        ref={inputRef}
-        type="file"
-        className="sr-only"
-        accept=".pdf,.docx,.xlsx"
-        onChange={onTrigger}
-      />
-      <Upload size={28} style={{ color: "rgba(0,212,255,0.6)" }} />
-      <p className="text-sm text-foreground font-medium">
-        Drag & Drop Tender Document or Click to Upload
-      </p>
-      <p className="text-xs text-muted-foreground">
-        Supports AI clause extraction, BOQ analysis, and risk scoring
-      </p>
-      <div className="flex gap-2 mt-1">
-        {["PDF", "DOCX", "XLSX"].map((ext) => (
-          <span key={ext} className="badge-low" style={{ fontSize: "0.65rem" }}>
-            {ext}
-          </span>
-        ))}
-      </div>
-    </label>
   );
 }
 
@@ -2387,12 +2175,6 @@ export default function ProcurementPage() {
   const orgData = getOrgData(selectedOrg.key);
   const orgVendors = orgData.vendors;
 
-  // Upload state
-  const [uploadPhase, setUploadPhase] = useState<UploadPhase>("idle");
-  const [uploadStep, setUploadStep] = useState(0);
-  const [stepProgress, setStepProgress] = useState(0);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
   // Clause state
   const [clauseTab, setClauseTab] = useState<ClauseTab>("all");
 
@@ -2468,37 +2250,6 @@ export default function ProcurementPage() {
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
   }
-
-  const simulateUpload = useCallback(() => {
-    setUploadPhase("uploading");
-    setUploadStep(0);
-    setStepProgress(0);
-    let currentStep = 0;
-    let progress = 0;
-    const tick = () => {
-      progress += 18;
-      if (progress >= 100) {
-        progress = 0;
-        currentStep += 1;
-        if (currentStep >= UPLOAD_STEPS.length) {
-          setUploadPhase("complete");
-          return;
-        }
-        setUploadStep(currentStep);
-      }
-      setStepProgress(Math.min(progress, 100));
-      timerRef.current = setTimeout(tick, 220);
-    };
-    timerRef.current = setTimeout(tick, 220);
-  }, []);
-
-  const handleDrop = useCallback(
-    (e: React.DragEvent) => {
-      e.preventDefault();
-      simulateUpload();
-    },
-    [simulateUpload],
-  );
 
   // Filtered active tenders
   const filtered = TENDERS.filter(
@@ -2676,7 +2427,11 @@ export default function ProcurementPage() {
           <button
             type="button"
             className="btn-primary text-sm flex items-center gap-2 py-2 px-4"
-            onClick={simulateUpload}
+            onClick={() =>
+              document
+                .getElementById("tender-document-analysis")
+                ?.scrollIntoView({ behavior: "smooth" })
+            }
             data-ocid="procurement.upload_button"
           >
             <Upload size={13} /> Upload Tender
@@ -2749,13 +2504,7 @@ export default function ProcurementPage() {
           </h2>
           <span className="text-label">AI-Powered Pre-Award Intelligence</span>
         </div>
-        <UploadPanel
-          phase={uploadPhase}
-          step={uploadStep}
-          stepProgress={stepProgress}
-          onDrop={handleDrop}
-          onTrigger={simulateUpload}
-        />
+        <TenderDocumentAnalyzer />
       </div>
 
       {/* ── FULL TENDER DATABASE ── */}
@@ -3334,12 +3083,16 @@ export default function ProcurementPage() {
             <div className="flex items-center justify-between mb-2">
               <h2 className="font-semibold text-foreground flex items-center gap-2">
                 <AlertTriangle size={14} style={{ color: "#FFB300" }} />
-                AI Clause Extraction & Risk Flags
+                Illustrative Tender Clause Risk Examples
               </h2>
               <span className="font-mono text-xs" style={{ color: "#00D4FF" }}>
-                TND-2024-NHA-0891
+                SAMPLE DATA
               </span>
             </div>
+            <p className="mb-2 text-xs text-muted-foreground">
+              Examples only — upload a document above to view findings from its
+              extracted text.
+            </p>
             <div className="flex gap-1">
               {(
                 [

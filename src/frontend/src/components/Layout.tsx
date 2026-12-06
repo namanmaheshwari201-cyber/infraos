@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronRight,
   ClipboardList,
+  CloudSun,
   FileBarChart,
   GitBranch,
   HardHat,
@@ -60,6 +61,12 @@ const NAV = [
         label: "Execution Intelligence",
         icon: Zap,
         path: "/app/execution",
+      },
+      {
+        id: "delay-prediction",
+        label: "Delay Prediction",
+        icon: CloudSun,
+        path: "/app/delay-prediction",
       },
       {
         id: "commercial",

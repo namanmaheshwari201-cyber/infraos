@@ -1,3 +1,4 @@
+import { Link } from "@tanstack/react-router";
 import {
   AlertTriangle,
   Bot,
@@ -64,13 +65,6 @@ interface Permit {
   status: PermitStatus;
   note: string;
   blocking?: boolean;
-}
-
-interface DelayPrediction {
-  project: string;
-  probability: number;
-  months: number;
-  cause: string;
 }
 
 interface ResourceGauge {
@@ -197,34 +191,6 @@ const PERMITS: Permit[] = [
     agency: "CMDA",
     status: "NOT APPLIED",
     note: "Dependent on Railway NOC",
-  },
-];
-
-const DELAY_PREDICTIONS: DelayPrediction[] = [
-  {
-    project: "Bangalore Metro Purple Line",
-    probability: 94,
-    months: 6,
-    cause:
-      "Monsoon season impact on tunneling + contractor resource constraints",
-  },
-  {
-    project: "Chennai Port Highway",
-    probability: 87,
-    months: 4,
-    cause: "Land acquisition stall + Railway NOC on critical path",
-  },
-  {
-    project: "Pune Ring Road Pkg 5",
-    probability: 71,
-    months: 2,
-    cause: "Sub-contractor cash flow stress signals detected",
-  },
-  {
-    project: "Delhi-Meerut RRTS Ph 2",
-    probability: 68,
-    months: 3,
-    cause: "Viaduct construction velocity 22% below plan",
   },
 ];
 
@@ -2288,64 +2254,6 @@ function PermitRow({ p, idx }: { p: Permit; idx: number }) {
   );
 }
 
-function DelayCard({
-  d,
-  idx,
-  onViewActions,
-}: {
-  d: DelayPrediction;
-  idx: number;
-  onViewActions: (project: string) => void;
-}) {
-  const probColor =
-    d.probability >= 90
-      ? "#FF3D00"
-      : d.probability >= 80
-        ? "#FF6D00"
-        : d.probability >= 70
-          ? "#FFB300"
-          : "#00D4FF";
-  return (
-    <div
-      className="glass-card p-3 space-y-2"
-      data-ocid={`execution.delay_prediction.item.${idx + 1}`}
-    >
-      <div className="flex items-start justify-between gap-2">
-        <p className="text-xs font-semibold text-foreground leading-tight">
-          {d.project}
-        </p>
-        <span
-          className="font-mono font-bold text-sm flex-shrink-0"
-          style={{ color: probColor }}
-        >
-          {d.probability}%
-        </span>
-      </div>
-      <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
-        <div
-          className="h-full rounded-full"
-          style={{
-            width: `${d.probability}%`,
-            background: `linear-gradient(90deg, ${probColor}88, ${probColor})`,
-          }}
-        />
-      </div>
-      <p className="text-label" style={{ fontSize: "0.65rem" }}>
-        {d.probability}% probability of &gt;{d.months} month delay
-      </p>
-      <p className="text-xs text-muted-foreground leading-snug">{d.cause}</p>
-      <button
-        type="button"
-        onClick={() => onViewActions(d.project)}
-        className="btn-secondary text-xs w-full py-1.5"
-        data-ocid={`execution.delay_action_button.${idx + 1}`}
-      >
-        View Recommended Actions
-      </button>
-    </div>
-  );
-}
-
 // ── Modal: Filter Panel ───────────────────────────────────────────────────────
 
 const FILTER_STATUSES = ["All", "ON TRACK", "AT RISK", "DELAYED", "CRITICAL"];
@@ -2650,11 +2558,6 @@ export default function ExecutionPage() {
 
   function handleAddMilestone(m: UserMilestone) {
     setUserMilestones((prev) => [m, ...prev]);
-  }
-
-  function handleViewActions(project: string) {
-    setActiveRecommendationProject(project);
-    setShowRecommendations(true);
   }
 
   return (
@@ -3340,15 +3243,15 @@ export default function ExecutionPage() {
 
       {/* ── Section 5: AI Delay Prediction + Resource Gauges ─────────────── */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {/* AI Delay Prediction Engine */}
+        {/* Delay Prediction link */}
         <div
-          className="glass-card overflow-hidden"
+          className="glass-card flex min-h-56 flex-col overflow-hidden"
           data-ocid="execution.delay_prediction_panel"
         >
           <div className="flex items-center gap-2 px-4 py-3 border-b border-border/30">
             <Bot size={14} className="text-primary" />
             <h2 className="font-semibold text-sm text-foreground">
-              AI Delay Prediction Engine
+              Delay Prediction
             </h2>
             <span
               className="ml-auto text-xs font-mono px-2 py-0.5 rounded"
@@ -3358,18 +3261,27 @@ export default function ExecutionPage() {
                 border: "1px solid rgba(0,212,255,0.18)",
               }}
             >
-              LIVE
+              MULTI-FACTOR
             </span>
           </div>
-          <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {DELAY_PREDICTIONS.map((d, idx) => (
-              <DelayCard
-                key={d.project}
-                d={d}
-                idx={idx}
-                onViewActions={handleViewActions}
-              />
-            ))}
+          <div className="flex flex-1 flex-col items-start justify-between gap-4 p-4">
+            <div>
+              <p className="text-sm font-semibold text-gray-100">
+                Model schedule risk across active infrastructure projects
+              </p>
+              <p className="mt-2 max-w-xl text-xs leading-relaxed text-muted-foreground">
+                Combine live weather, material lead times, workforce and
+                equipment capacity, and clearance bottlenecks. Test scenarios,
+                review upcoming risk weeks, and compare mitigation plans.
+              </p>
+            </div>
+            <Link
+              to="/app/delay-prediction"
+              className="btn-secondary inline-flex min-h-10 items-center gap-2 px-4 text-xs"
+              data-ocid="execution.delay_prediction_link"
+            >
+              Open Delay Prediction <ChevronRight size={14} />
+            </Link>
           </div>
         </div>
 

@@ -16,14 +16,22 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Slider } from "../components/ui/slider";
 
-const SAMPLE_WIDTH = 160;
-const SAMPLE_HEIGHT = 90;
+const SAMPLE_WIDTH = 320;
+const SAMPLE_HEIGHT = 180;
 const TARGET_LEFT = SAMPLE_WIDTH / 4;
 const TARGET_TOP = SAMPLE_HEIGHT / 4;
 const TARGET_WIDTH = SAMPLE_WIDTH / 2;
 const TARGET_HEIGHT = SAMPLE_HEIGHT / 2;
-const PIXEL_NOISE_FLOOR = 35;
+const MIN_PIXEL_THRESHOLD = 8;
+const MAX_PIXEL_THRESHOLD = 35;
+const NOISE_CALIBRATION_MS = 1000;
 const REFERENCE_SETTLE_MS = 3000;
+
+interface ImageFeatures {
+  luminance: Uint8Array;
+  gradientX: Int16Array;
+  gradientY: Int16Array;
+}
 
 interface SafetyAlert {
   id: number;
@@ -71,10 +79,10 @@ function drawCameraFrame(
   );
 }
 
-function getBlurredGrayscale(
+function getImageFeatures(
   source: HTMLCanvasElement,
   blurredCanvas: HTMLCanvasElement,
-): Uint8Array {
+): ImageFeatures {
   if (
     blurredCanvas.width !== SAMPLE_WIDTH ||
     blurredCanvas.height !== SAMPLE_HEIGHT
@@ -89,21 +97,35 @@ function getBlurredGrayscale(
     throw new Error("Could not initialize the image comparison canvas.");
 
   context.clearRect(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
-  context.filter = "blur(1.5px)";
+  context.filter = "blur(0.75px)";
   context.drawImage(source, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
   context.filter = "none";
 
   const pixels = context.getImageData(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT).data;
-  const grayscale = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
-  for (let pixel = 0; pixel < grayscale.length; pixel += 1) {
+  const luminance = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
+  for (let pixel = 0; pixel < luminance.length; pixel += 1) {
     const offset = pixel * 4;
-    grayscale[pixel] = Math.round(
+    luminance[pixel] = Math.round(
       pixels[offset] * 0.299 +
         pixels[offset + 1] * 0.587 +
         pixels[offset + 2] * 0.114,
     );
   }
-  return grayscale;
+
+  const gradientX = new Int16Array(luminance.length);
+  const gradientY = new Int16Array(luminance.length);
+  for (let y = 1; y < SAMPLE_HEIGHT - 1; y += 1) {
+    for (let x = 1; x < SAMPLE_WIDTH - 1; x += 1) {
+      const pixel = y * SAMPLE_WIDTH + x;
+      gradientX[pixel] = Math.round(
+        (luminance[pixel + 1] - luminance[pixel - 1]) / 2,
+      );
+      gradientY[pixel] = Math.round(
+        (luminance[pixel + SAMPLE_WIDTH] - luminance[pixel - SAMPLE_WIDTH]) / 2,
+      );
+    }
+  }
+  return { luminance, gradientX, gradientY };
 }
 
 export default function LiveSafetyVisionPage() {
@@ -111,12 +133,18 @@ export default function LiveSafetyVisionPage() {
   const sampleCanvasRef = useRef<HTMLCanvasElement>(null);
   const heatmapCanvasRef = useRef<HTMLCanvasElement>(null);
   const blurredCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const referenceImageRef = useRef<Uint8Array | null>(null);
+  const referenceImageRef = useRef<ImageFeatures | null>(null);
   const animationFrameRef = useRef<number | null>(null);
   const referenceTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
   const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
+    null,
+  );
+  const calibrationIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
+    null,
+  );
+  const calibrationTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -132,6 +160,11 @@ export default function LiveSafetyVisionPage() {
   const [stabilizationCountdown, setStabilizationCountdown] = useState<
     number | null
   >(null);
+  const [noiseCalibrationRunning, setNoiseCalibrationRunning] = useState(false);
+  const [noiseCalibrationError, setNoiseCalibrationError] = useState<
+    string | null
+  >(null);
+  const [noiseBaseline, setNoiseBaseline] = useState<number | null>(null);
   const [stability, setStability] = useState(100);
   const [changedArea, setChangedArea] = useState(0);
   const [shiftProxy, setShiftProxy] = useState(0);
@@ -139,6 +172,13 @@ export default function LiveSafetyVisionPage() {
   const [alerts, setAlerts] = useState<SafetyAlert[]>([]);
 
   const cameraActive = stream !== null;
+  const sliderPixelThreshold =
+    MIN_PIXEL_THRESHOLD +
+    ((sensitivityMm - 1) / 9) * (MAX_PIXEL_THRESHOLD - MIN_PIXEL_THRESHOLD);
+  const effectivePixelThreshold = Math.max(
+    sliderPixelThreshold,
+    noiseBaseline ?? 0,
+  );
 
   useEffect(() => {
     if (!stream) return;
@@ -170,6 +210,12 @@ export default function LiveSafetyVisionPage() {
       }
       if (countdownIntervalRef.current !== null) {
         clearInterval(countdownIntervalRef.current);
+      }
+      if (calibrationIntervalRef.current !== null) {
+        clearInterval(calibrationIntervalRef.current);
+      }
+      if (calibrationTimeoutRef.current !== null) {
+        clearTimeout(calibrationTimeoutRef.current);
       }
       if (audioContextRef.current) {
         void audioContextRef.current.close();
@@ -267,10 +313,6 @@ export default function LiveSafetyVisionPage() {
       return;
     }
 
-    const pixelThreshold = Math.max(
-      PIXEL_NOISE_FLOOR,
-      10 + (sensitivityMm - 1) * 2.5,
-    );
     const areaThreshold = 0.35 + (sensitivityMm - 1) * 0.25;
 
     const processFrame = (time: number) => {
@@ -284,9 +326,9 @@ export default function LiveSafetyVisionPage() {
       lastFrameTimeRef.current = time;
 
       drawCameraFrame(video, sampleCanvas, sampleContext);
-      let current: Uint8Array;
+      let current: ImageFeatures;
       try {
-        current = getBlurredGrayscale(sampleCanvas, blurredCanvas);
+        current = getImageFeatures(sampleCanvas, blurredCanvas);
       } catch (error) {
         setCameraError(
           error instanceof Error
@@ -304,13 +346,19 @@ export default function LiveSafetyVisionPage() {
       for (let y = TARGET_TOP; y < TARGET_TOP + TARGET_HEIGHT; y += 1) {
         for (let x = TARGET_LEFT; x < TARGET_LEFT + TARGET_WIDTH; x += 1) {
           const pixel = y * SAMPLE_WIDTH + x;
-          const difference = Math.abs(current[pixel] - reference[pixel]);
+          const difference = Math.max(
+            Math.abs(current.luminance[pixel] - reference.luminance[pixel]),
+            Math.abs(current.gradientX[pixel] - reference.gradientX[pixel]),
+            Math.abs(current.gradientY[pixel] - reference.gradientY[pixel]),
+          );
 
-          if (difference > pixelThreshold) {
+          if (difference > effectivePixelThreshold) {
             changedPixels += 1;
             const offset = pixel * 4;
             const output =
-              difference > pixelThreshold + 24 ? [255, 40, 20] : [255, 220, 0];
+              difference > effectivePixelThreshold + 4
+                ? [255, 40, 20]
+                : [255, 220, 0];
             heatmap.data[offset] = output[0];
             heatmap.data[offset + 1] = output[1];
             heatmap.data[offset + 2] = output[2];
@@ -344,7 +392,13 @@ export default function LiveSafetyVisionPage() {
         cancelAnimationFrame(animationFrameRef.current);
       }
     };
-  }, [cameraActive, recordAlert, referenceLocked, sensitivityMm]);
+  }, [
+    cameraActive,
+    effectivePixelThreshold,
+    recordAlert,
+    referenceLocked,
+    sensitivityMm,
+  ]);
 
   async function startCamera() {
     setCameraError(null);
@@ -388,6 +442,8 @@ export default function LiveSafetyVisionPage() {
       setReferenceLocked(false);
       setStabilizationCountdown(null);
       referenceImageRef.current = null;
+      setNoiseBaseline(null);
+      setNoiseCalibrationError(null);
     } catch (error) {
       setCameraError(
         error instanceof Error
@@ -406,6 +462,17 @@ export default function LiveSafetyVisionPage() {
       clearInterval(countdownIntervalRef.current);
       countdownIntervalRef.current = null;
     }
+    if (calibrationIntervalRef.current !== null) {
+      clearInterval(calibrationIntervalRef.current);
+      calibrationIntervalRef.current = null;
+    }
+    if (calibrationTimeoutRef.current !== null) {
+      clearTimeout(calibrationTimeoutRef.current);
+      calibrationTimeoutRef.current = null;
+    }
+    setNoiseCalibrationRunning(false);
+    setNoiseCalibrationError(null);
+    setNoiseBaseline(null);
     setStabilizationCountdown(null);
     setStream(null);
     setReferenceLocked(false);
@@ -417,6 +484,110 @@ export default function LiveSafetyVisionPage() {
     setStability(100);
     const context = heatmapCanvasRef.current?.getContext("2d");
     context?.clearRect(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+  }
+
+  function calibrateStillNoise() {
+    const video = videoRef.current;
+    const canvas = sampleCanvasRef.current;
+    const context = canvas?.getContext("2d", { willReadFrequently: true });
+    if (!video || !canvas || !context || video.videoWidth === 0) {
+      setNoiseCalibrationError(
+        "Wait for the camera feed to become ready before calibrating.",
+      );
+      return;
+    }
+
+    if (
+      calibrationIntervalRef.current !== null ||
+      calibrationTimeoutRef.current !== null
+    ) {
+      return;
+    }
+
+    const blurredCanvas =
+      blurredCanvasRef.current ?? document.createElement("canvas");
+    blurredCanvasRef.current = blurredCanvas;
+    let previous: ImageFeatures | null = null;
+    const differences: number[] = [];
+
+    setNoiseCalibrationError(null);
+    setNoiseCalibrationRunning(true);
+    calibrationIntervalRef.current = setInterval(() => {
+      try {
+        if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+        drawCameraFrame(video, canvas, context);
+        const current = getImageFeatures(canvas, blurredCanvas);
+
+        if (previous) {
+          for (
+            let y = TARGET_TOP + 1;
+            y < TARGET_TOP + TARGET_HEIGHT - 1;
+            y += 1
+          ) {
+            for (
+              let x = TARGET_LEFT + 1;
+              x < TARGET_LEFT + TARGET_WIDTH - 1;
+              x += 1
+            ) {
+              const pixel = y * SAMPLE_WIDTH + x;
+              differences.push(
+                Math.max(
+                  Math.abs(
+                    current.luminance[pixel] - previous.luminance[pixel],
+                  ),
+                  Math.abs(
+                    current.gradientX[pixel] - previous.gradientX[pixel],
+                  ),
+                  Math.abs(
+                    current.gradientY[pixel] - previous.gradientY[pixel],
+                  ),
+                ),
+              );
+            }
+          }
+        }
+        previous = current;
+      } catch (error) {
+        setNoiseCalibrationError(
+          error instanceof Error
+            ? error.message
+            : "Could not measure camera noise.",
+        );
+        if (calibrationIntervalRef.current !== null) {
+          clearInterval(calibrationIntervalRef.current);
+          calibrationIntervalRef.current = null;
+        }
+        if (calibrationTimeoutRef.current !== null) {
+          clearTimeout(calibrationTimeoutRef.current);
+          calibrationTimeoutRef.current = null;
+        }
+        setNoiseCalibrationRunning(false);
+      }
+    }, 100);
+
+    calibrationTimeoutRef.current = setTimeout(() => {
+      calibrationTimeoutRef.current = null;
+      if (calibrationIntervalRef.current !== null) {
+        clearInterval(calibrationIntervalRef.current);
+        calibrationIntervalRef.current = null;
+      }
+      if (calibrationTimeoutRef.current !== null) {
+        clearTimeout(calibrationTimeoutRef.current);
+        calibrationTimeoutRef.current = null;
+      }
+      setNoiseCalibrationRunning(false);
+
+      if (differences.length === 0) {
+        setNoiseCalibrationError(
+          "Not enough camera frames were available to calibrate noise.",
+        );
+        return;
+      }
+
+      differences.sort((a, b) => a - b);
+      const percentileIndex = Math.floor((differences.length - 1) * 0.99);
+      setNoiseBaseline(differences[percentileIndex] + 2);
+    }, NOISE_CALIBRATION_MS + 100);
   }
 
   function lockReference() {
@@ -461,7 +632,7 @@ export default function LiveSafetyVisionPage() {
         const blurredCanvas =
           blurredCanvasRef.current ?? document.createElement("canvas");
         blurredCanvasRef.current = blurredCanvas;
-        referenceImageRef.current = getBlurredGrayscale(canvas, blurredCanvas);
+        referenceImageRef.current = getImageFeatures(canvas, blurredCanvas);
         triggeredRef.current = false;
         lastFrameTimeRef.current = 0;
         setAboveThreshold(false);
@@ -588,7 +759,7 @@ export default function LiveSafetyVisionPage() {
                 className="pointer-events-none absolute left-1/4 top-1/4 flex h-1/2 w-1/2 items-start justify-center border-2 border-dashed border-yellow-300/80"
               >
                 <span className="-mt-5 rounded bg-black/75 px-2 py-0.5 text-[9px] font-semibold tracking-widest text-yellow-200">
-                  TARGET ZONE
+                  ACTIVE STRUCTURAL ZONE
                 </span>
               </div>
             )}
@@ -618,7 +789,9 @@ export default function LiveSafetyVisionPage() {
                   <button
                     type="button"
                     onClick={lockReference}
-                    disabled={stabilizationCountdown !== null}
+                    disabled={
+                      stabilizationCountdown !== null || noiseCalibrationRunning
+                    }
                     className="btn-primary inline-flex min-h-11 items-center gap-2 px-4"
                   >
                     {stabilizationCountdown !== null ? (
@@ -640,6 +813,21 @@ export default function LiveSafetyVisionPage() {
                     className="btn-secondary min-h-11 px-4"
                   >
                     Stop camera
+                  </button>
+                  <button
+                    type="button"
+                    onClick={calibrateStillNoise}
+                    disabled={noiseCalibrationRunning}
+                    className="btn-secondary inline-flex min-h-11 items-center gap-2 px-4"
+                  >
+                    {noiseCalibrationRunning ? (
+                      <Activity size={15} className="animate-pulse" />
+                    ) : (
+                      <Check size={15} />
+                    )}
+                    {noiseCalibrationRunning
+                      ? "Measuring noise…"
+                      : "Calibrate Still Noise"}
                   </button>
                   <button
                     type="button"
@@ -673,7 +861,7 @@ export default function LiveSafetyVisionPage() {
                   Sensitivity threshold
                 </label>
                 <span className="font-mono text-sm font-bold text-primary">
-                  {sensitivityMm} mm*
+                  {sensitivityMm} mm* · {sliderPixelThreshold.toFixed(0)}/255
                 </span>
               </div>
               <Slider
@@ -693,6 +881,25 @@ export default function LiveSafetyVisionPage() {
                 *Nominal visual-sensitivity setting only. It is not a calibrated
                 physical displacement threshold.
               </p>
+              <p className="mt-1 text-[11px] leading-relaxed text-gray-500">
+                Effective pixel / edge threshold:{" "}
+                <span className="font-mono text-gray-300">
+                  {effectivePixelThreshold.toFixed(0)}/255
+                </span>
+                {noiseBaseline !== null
+                  ? ` · calibrated noise baseline ${noiseBaseline}/255`
+                  : ""}
+              </p>
+              <p className="mt-1 text-[11px] leading-relaxed text-gray-500">
+                Calibrate with the scene still for one second. A measured noise
+                floor can raise the effective threshold; it cannot guarantee a
+                100% reading or distinguish camera noise from real motion.
+              </p>
+              {noiseCalibrationError && (
+                <p role="alert" className="mt-2 text-xs text-red-300">
+                  Calibration: {noiseCalibrationError}
+                </p>
+              )}
             </div>
 
             {cameraError && (

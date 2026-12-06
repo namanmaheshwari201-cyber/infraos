@@ -17,6 +17,7 @@ import AssetsPage from "./pages/AssetsPage";
 import AuditTrailPage from "./pages/AuditTrailPage";
 import CommercialPage from "./pages/CommercialPage";
 import DashboardPage from "./pages/DashboardPage";
+import DelayPredictionPage from "./pages/DelayPredictionPage";
 import ExecutionPage from "./pages/ExecutionPage";
 import GovernancePage from "./pages/GovernancePage";
 import LandingPage from "./pages/LandingPage";
@@ -34,6 +35,7 @@ const ROUTE_TITLES: Record<string, string> = {
   "/app/dashboard": "Dashboard | InfraOS",
   "/app/procurement": "Procurement Intelligence | InfraOS",
   "/app/execution": "Execution Intelligence | InfraOS",
+  "/app/delay-prediction": "Delay Prediction | InfraOS",
   "/app/commercial": "Commercial Risk | InfraOS",
   "/app/governance": "Governance Intelligence | InfraOS",
   "/app/assets": "Asset Intelligence | InfraOS",
@@ -110,6 +112,11 @@ const executionRoute = createRoute({
   path: "/execution",
   component: ExecutionPage,
 });
+const delayPredictionRoute = createRoute({
+  getParentRoute: () => appRootRoute,
+  path: "/delay-prediction",
+  component: DelayPredictionPage,
+});
 const commercialRoute = createRoute({
   getParentRoute: () => appRootRoute,
   path: "/commercial",
@@ -178,6 +185,7 @@ const routeTree = rootRoute.addChildren([
     dashboardRoute,
     procurementRoute,
     executionRoute,
+    delayPredictionRoute,
     commercialRoute,
     governanceRoute,
     assetsRoute,

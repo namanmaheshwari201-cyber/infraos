@@ -414,6 +414,37 @@
   z-index: 0;
 }
 
+.satellite-leaflet-map .satellite-thermal-tiles {
+  filter: brightness(0.52) contrast(1.48) saturate(1.75) hue-rotate(320deg);
+}
+
+.satellite-leaflet-map .satellite-approved-boundary {
+  filter: drop-shadow(0 0 4px rgba(56, 232, 255, 0.95));
+}
+
+.satellite-map-callout {
+  background: transparent;
+  border: 0;
+  white-space: nowrap;
+}
+
+.satellite-map-callout span {
+  display: inline-block;
+  border: 1px solid rgba(255, 61, 0, 0.8);
+  border-radius: 3px;
+  background: rgba(15, 8, 8, 0.9);
+  box-shadow: 0 0 12px rgba(255, 61, 0, 0.5);
+  color: #ffe4dc;
+  font: 700 10px/1.2 var(--font-mono);
+  padding: 5px 7px;
+  text-shadow: 0 0 5px rgba(255, 61, 0, 0.6);
+}
+
+.satellite-xray-divider:focus-visible {
+  outline: 2px solid #38e8ff;
+  outline-offset: -2px;
+}
+
 .satellite-leaflet-map .leaflet-popup-content-wrapper,
 .satellite-leaflet-map .leaflet-popup-tip {
   background: #101820;

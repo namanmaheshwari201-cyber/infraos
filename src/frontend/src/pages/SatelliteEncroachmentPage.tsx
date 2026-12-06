@@ -8,7 +8,12 @@ import {
   ShieldAlert,
   Waves,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import {
+  type PointerEvent as ReactPointerEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { useRiskAlerts } from "../context/RiskAlertContext";
 
@@ -36,7 +41,7 @@ const CORRIDORS: Corridor[] = [
     id: "nh9-hindon",
     name: "NH-9 & Hindon Canal, Ghaziabad",
     district: "Ghaziabad · Delhi-NCR",
-    center: [28.6415, 77.3714],
+    center: [28.6365, 77.3765],
     metrics: {
       encroachedArea: "14,800",
       drainageBlocked: 68,
@@ -48,7 +53,7 @@ const CORRIDORS: Corridor[] = [
     id: "yamuna-dnd",
     name: "Yamuna Floodplain & DND, Delhi",
     district: "Delhi · Noida",
-    center: [28.57, 77.265],
+    center: [28.5665, 77.272],
     metrics: {
       encroachedArea: "9,600",
       drainageBlocked: 54,
@@ -72,18 +77,18 @@ const CORRIDORS: Corridor[] = [
 
 const VIOLATIONS: Violation[] = [
   {
-    title: "Illustrative riverbank encroachment",
-    detail: "Sample change polygon · field verification required",
+    title: "ILLEGAL ENCROACHMENT",
+    detail: "Riverbank buffer polygon · verify against approved plans",
     color: "#ff3d00",
   },
   {
-    title: "Illustrative stormwater drain obstruction",
-    detail: "Sample drainage polygon · flow status not measured",
+    title: "DRAIN BLOCKAGE 68%",
+    detail: "Stormwater channel polygon · field flow measurement required",
     color: "#ffb300",
   },
   {
-    title: "Illustrative protected-buffer change",
-    detail: "Sample buffer polygon · confirm against approved plans",
+    title: "ILLEGAL ENCROACHMENT",
+    detail: "Protected canal buffer polygon · field verification required",
     color: "#ff3d00",
   },
 ];
@@ -142,7 +147,10 @@ export default function SatelliteEncroachmentPage() {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const violationLayerRef = useRef<L.GeoJSON | null>(null);
+  const calloutLayerRef = useRef<L.LayerGroup | null>(null);
+  const approvedBoundaryRef = useRef<L.Polyline | null>(null);
   const escalationRef = useRef<(reason: string) => void>(() => {});
+  const splitDragRef = useRef(false);
   const corridor =
     CORRIDORS.find((item) => item.id === corridorId) ?? CORRIDORS[0];
 
@@ -160,16 +168,40 @@ export default function SatelliteEncroachmentPage() {
         maxZoom: 19,
       },
     ).addTo(map);
+    const scanImageryPane = map.createPane("scanImageryPane");
+    scanImageryPane.style.zIndex = "200";
+    L.tileLayer(
+      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      {
+        attribution:
+          'Tiles &copy; <a href="https://www.esri.com/">Esri</a> — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community',
+        maxZoom: 19,
+        pane: "scanImageryPane",
+        className: "satellite-thermal-tiles",
+      },
+    ).addTo(map);
+    const approvedBoundaryPane = map.createPane("approvedBoundaryPane");
+    approvedBoundaryPane.style.zIndex = "420";
     const violationPane = map.createPane("violationPane");
     violationPane.style.zIndex = "450";
+    const calloutPane = map.createPane("calloutPane");
+    calloutPane.style.zIndex = "470";
+    approvedBoundaryRef.current = L.polyline([], {
+      pane: "approvedBoundaryPane",
+      color: "#38e8ff",
+      opacity: 1,
+      weight: 4,
+      dashArray: "8 5",
+      className: "satellite-approved-boundary",
+    }).addTo(map);
     violationLayerRef.current = L.geoJSON(undefined, {
       pane: "violationPane",
       style: (feature) => ({
         color: feature?.properties.color ?? "#ff3d00",
         fillColor: feature?.properties.color ?? "#ff3d00",
-        fillOpacity: 0.34,
-        weight: 3,
-        dashArray: "7 5",
+        fillOpacity: 0.55,
+        weight: 4,
+        dashArray: "5 3",
       }),
       onEachFeature: (feature, layer) => {
         layer.on("click", () => {
@@ -191,11 +223,14 @@ export default function SatelliteEncroachmentPage() {
         });
       },
     }).addTo(map);
+    calloutLayerRef.current = L.layerGroup().addTo(map);
 
     const request = requestAnimationFrame(() => map.invalidateSize());
     return () => {
       cancelAnimationFrame(request);
       violationLayerRef.current = null;
+      calloutLayerRef.current = null;
+      approvedBoundaryRef.current = null;
       mapRef.current = null;
       map.remove();
     };
@@ -204,19 +239,54 @@ export default function SatelliteEncroachmentPage() {
   useEffect(() => {
     const map = mapRef.current;
     const layer = violationLayerRef.current;
-    if (!map || !layer) return;
+    const callouts = calloutLayerRef.current;
+    const boundary = approvedBoundaryRef.current;
+    if (!map || !layer || !callouts || !boundary) return;
 
     map.setView(corridor.center, 16, { animate: true });
     layer.clearLayers();
-    layer.addData(makeFeatureCollection(corridor.center));
-    const pane = map.getPane("violationPane");
-    if (pane) pane.style.clipPath = `inset(0 0 0 ${splitPercent}%)`;
+    const collection = makeFeatureCollection(corridor.center);
+    layer.addData(collection);
+    callouts.clearLayers();
+    const [latitude, longitude] = corridor.center;
+    const canalLine: L.LatLngExpression[] = [
+      [latitude - 0.002, longitude - 0.00055],
+      [latitude - 0.001, longitude - 0.00025],
+      [latitude, longitude - 0.00045],
+      [latitude + 0.001, longitude - 0.00015],
+      [latitude + 0.002, longitude + 0.00015],
+    ];
+    boundary.setLatLngs(canalLine);
+    const calloutLocations: Array<[number, number]> = [
+      [latitude - 0.0006, longitude + 0.00045],
+      [latitude + 0.00075, longitude + 0.00055],
+    ];
+    const calloutLabels = ["ILLEGAL ENCROACHMENT", `DRAIN BLOCKAGE ${corridor.metrics.drainageBlocked}%`];
+    calloutLocations.forEach((location, index) => {
+      const icon = L.divIcon({
+        className: "satellite-map-callout",
+        html: `<span>${calloutLabels[index]}</span>`,
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      });
+      L.marker(location, { icon, pane: "calloutPane", interactive: false }).addTo(
+        callouts,
+      );
+    });
     setHoldIssued(false);
   }, [corridor]);
 
   useEffect(() => {
-    const pane = mapRef.current?.getPane("violationPane");
-    if (pane) pane.style.clipPath = `inset(0 0 0 ${splitPercent}%)`;
+    const map = mapRef.current;
+    if (!map) return;
+    const clipRight = `inset(0 0 0 ${splitPercent}%)`;
+    const clipLeft = `inset(0 ${100 - splitPercent}% 0 0)`;
+    for (const paneName of ["scanImageryPane", "violationPane", "calloutPane"]) {
+      const pane = map.getPane(paneName);
+      if (pane) pane.style.clipPath = clipRight;
+    }
+    const boundaryPane = map.getPane("approvedBoundaryPane");
+    if (boundaryPane) boundaryPane.style.clipPath = clipLeft;
   }, [splitPercent]);
 
   function issueEscalation(reason = "Illustrative satellite change polygon") {
@@ -241,7 +311,15 @@ export default function SatelliteEncroachmentPage() {
         description: `${corridor.district} · review against authoritative imagery and field inspection.`,
       });
     }
-    escalationRef.current = issueEscalation;
+  }
+  escalationRef.current = issueEscalation;
+
+  function updateSplitFromPointer(event: ReactPointerEvent<HTMLButtonElement>) {
+    const bounds = event.currentTarget.parentElement?.getBoundingClientRect();
+    if (!bounds || bounds.width === 0) return;
+    setSplitPercent(
+      clampSplit(((event.clientX - bounds.left) / bounds.width) * 100),
+    );
   }
 
   return (
@@ -316,7 +394,7 @@ export default function SatelliteEncroachmentPage() {
             Sample polygons — not a live AI scan
           </span>
         </div>
-        <div className="relative">
+        <div className="relative" data-satellite-map-split>
           <div
             ref={mapContainerRef}
             className="satellite-leaflet-map h-[min(68vh,620px)] min-h-[360px] w-full bg-[#101915]"
@@ -336,11 +414,55 @@ export default function SatelliteEncroachmentPage() {
               Illustrative overlay · click a polygon for details
             </p>
           </div>
+          <button
+            type="button"
+            role="slider"
+            aria-label="Drag satellite X-Ray divider"
+            aria-valuemin={8}
+            aria-valuemax={92}
+            aria-valuenow={Math.round(splitPercent)}
+            className="satellite-xray-divider absolute bottom-0 top-0 z-[700] w-10 -translate-x-1/2 cursor-ew-resize touch-none bg-transparent"
+            style={{ left: `${splitPercent}%` }}
+            onPointerDown={(event) => {
+              event.stopPropagation();
+              event.currentTarget.setPointerCapture(event.pointerId);
+              splitDragRef.current = true;
+              updateSplitFromPointer(event);
+            }}
+            onPointerMove={(event) => {
+              if (!splitDragRef.current) return;
+              updateSplitFromPointer(event);
+            }}
+            onPointerUp={(event) => {
+              splitDragRef.current = false;
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                event.currentTarget.releasePointerCapture(event.pointerId);
+              }
+            }}
+            onPointerCancel={() => {
+              splitDragRef.current = false;
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowLeft") {
+                event.preventDefault();
+                setSplitPercent((value) => clampSplit(value - 2));
+              }
+              if (event.key === "ArrowRight") {
+                event.preventDefault();
+                setSplitPercent((value) => clampSplit(value + 2));
+              }
+            }}
+          >
+            <span className="absolute bottom-0 left-1/2 top-0 w-1 -translate-x-1/2 bg-cyan-200 shadow-[0_0_16px_4px_rgba(56,232,255,0.8)]" />
+            <span className="absolute left-1/2 top-1/2 flex h-12 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-cyan-100 bg-[#071015]/95 text-sm text-cyan-100 shadow-[0_0_20px_rgba(56,232,255,0.8)]">
+              ◀▶
+            </span>
+          </button>
         </div>
         <div className="space-y-2 border-t border-border/40 px-4 py-3">
           <div className="flex justify-between text-[9px] text-gray-400">
-            <span>2024 Approved Masterplan ←</span>
-            <span>→ 2026 AI Violation Scan</span>
+            <span>← 2024 Approved Masterplan</span>
+            <span>2026 AI Violation Scan →</span>
           </div>
           <input
             type="range"
@@ -354,8 +476,8 @@ export default function SatelliteEncroachmentPage() {
             className="w-full accent-cyan-400"
           />
           <p className="text-[9px] text-gray-500">
-            Drag the slider to reveal polygons; click a highlighted area for
-            details and escalation.
+            Drag the on-map divider or slider to reveal the overlays; click a
+            highlighted area for details and escalation.
           </p>
         </div>
       </section>
@@ -363,7 +485,7 @@ export default function SatelliteEncroachmentPage() {
       <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <article className="glass-card p-4">
           <p className="text-[9px] font-semibold uppercase tracking-wider text-gray-400">
-            Sample encroached area
+            Encroached Area
           </p>
           <p className="mt-2 text-2xl font-bold text-red-200">
             {corridor.metrics.encroachedArea} <span className="text-xs">sq.m</span>
@@ -371,7 +493,7 @@ export default function SatelliteEncroachmentPage() {
         </article>
         <article className="glass-card p-4">
           <p className="text-[9px] font-semibold uppercase tracking-wider text-gray-400">
-            Sample drainage obstruction
+            Drain Flow Blocked
           </p>
           <p className="mt-2 flex items-center gap-2 text-2xl font-bold text-amber-200">
             <Waves size={18} />
@@ -380,16 +502,16 @@ export default function SatelliteEncroachmentPage() {
         </article>
         <article className="glass-card p-4">
           <p className="text-[9px] font-semibold uppercase tracking-wider text-gray-400">
-            Indicative flood risk
+            Monsoon Flood Risk
           </p>
           <p className="mt-2 flex items-center gap-2 text-2xl font-bold text-red-300">
             <ShieldAlert size={18} />
-            {corridor.metrics.score}/100
+            CRITICAL
           </p>
         </article>
         <article className="glass-card p-4">
           <p className="text-[9px] font-semibold uppercase tracking-wider text-gray-400">
-            Indicative civic penalty
+            Civic Penalty
           </p>
           <p className="mt-2 text-2xl font-bold text-amber-200">
             {corridor.metrics.municipalFine}

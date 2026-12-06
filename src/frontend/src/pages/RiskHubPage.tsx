@@ -8,11 +8,13 @@ import {
   Home,
   Info,
   Shield,
+  Trash2,
   TrendingDown,
   TrendingUp,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 import {
   CartesianGrid,
   Cell,
@@ -438,7 +440,12 @@ function exportRiskSnapshot() {
 // ── Main Component ─────────────────────────────────────────────────────────────
 export default function RiskHubPage() {
   const navigate = useNavigate();
-  const { incidents, markIncidentsRead, updateIncidentStatus } =
+  const {
+    incidents,
+    clearIncidents,
+    markIncidentsRead,
+    updateIncidentStatus,
+  } =
     useRiskAlerts();
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [detailProject, setDetailProject] = useState<RiskProject | null>(null);
@@ -447,6 +454,16 @@ export default function RiskHubPage() {
   useEffect(() => {
     markIncidentsRead();
   }, [markIncidentsRead]);
+
+  function deleteAllIncidents() {
+    if (incidents.length === 0) return;
+    const confirmed = window.confirm(
+      `Delete all ${incidents.length} live incidents from Risk Hub? This cannot be undone.`,
+    );
+    if (confirmed && clearIncidents()) {
+      toast.success("All live Risk Hub incidents were deleted.");
+    }
+  }
 
   const critical = RISK_PROJECTS.filter((p) => p.overall > 75).length;
   const high = RISK_PROJECTS.filter(
@@ -570,10 +587,21 @@ export default function RiskHubPage() {
             <h2 className="text-sm font-bold uppercase tracking-wider text-red-300">
               Live Field Incidents · Risk &amp; Inspection
             </h2>
-            <span className="text-[10px] text-gray-500">
-              Shared live feed · {incidents.length} incident
-              {incidents.length === 1 ? "" : "s"}
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="text-[10px] text-gray-500">
+                Shared live feed · {incidents.length} incident
+                {incidents.length === 1 ? "" : "s"}
+              </span>
+              <button
+                type="button"
+                onClick={deleteAllIncidents}
+                className="flex items-center gap-1.5 rounded-lg border border-red-400/30 bg-red-400/10 px-3 py-2 text-xs font-semibold text-red-300 hover:bg-red-400/20"
+                data-ocid="riskhub.delete_all_incidents"
+              >
+                <Trash2 size={13} />
+                Delete all
+              </button>
+            </div>
           </div>
           {incidents.map((incident, index) => (
             <article

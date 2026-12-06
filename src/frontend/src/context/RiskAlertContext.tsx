@@ -106,6 +106,7 @@ interface RiskAlertContextValue {
   addAcousticIncident: (
     incident: Omit<AcousticIntegrityIncident, "status" | "unread" | "kind">,
   ) => boolean;
+  clearIncidents: () => boolean;
   markIncidentsRead: () => void;
   updateIncidentStatus: (id: string, status: RiskIncident["status"]) => void;
 }
@@ -322,6 +323,11 @@ export function RiskAlertProvider({ children }: { children: ReactNode }) {
     [commitIncidents],
   );
 
+  const clearIncidents = useCallback(
+    () => commitIncidents([]),
+    [commitIncidents],
+  );
+
   const markIncidentsRead = useCallback(() => {
     const unread = incidentsRef.current.filter((incident) => incident.unread);
     if (unread.length === 0) return;
@@ -378,6 +384,7 @@ export function RiskAlertProvider({ children }: { children: ReactNode }) {
         addSatelliteIncident,
         addFogGlareIncident,
         addAcousticIncident,
+        clearIncidents,
         markIncidentsRead,
         updateIncidentStatus,
       }}

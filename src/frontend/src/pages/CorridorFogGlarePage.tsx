@@ -42,7 +42,7 @@ function drawFogOverlay(context: CanvasRenderingContext2D, strength: number) {
   context.save();
   context.filter = "blur(4px)";
   context.fillStyle = `rgba(225, 232, 240, ${(strength / 100) * 0.78})`;
-  context.fillRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+  context.fillRect(0, 0, context.canvas.width, context.canvas.height);
   context.restore();
 }
 
@@ -613,15 +613,45 @@ export default function CorridorFogGlarePage() {
         return;
       }
 
+      const renderWidth =
+        feedMode === "webcam" && video ? video.videoWidth || 1280 : FRAME_WIDTH;
+      const renderHeight =
+        feedMode === "webcam" && video
+          ? video.videoHeight || 720
+          : FRAME_HEIGHT;
+      if (
+        rawCanvas &&
+        (rawCanvas.width !== renderWidth || rawCanvas.height !== renderHeight)
+      ) {
+        rawCanvas.width = renderWidth;
+        rawCanvas.height = renderHeight;
+      }
+      if (
+        enhancedCanvas &&
+        (enhancedCanvas.width !== renderWidth ||
+          enhancedCanvas.height !== renderHeight)
+      ) {
+        enhancedCanvas.width = renderWidth;
+        enhancedCanvas.height = renderHeight;
+      }
+      const scaleX = renderWidth / FRAME_WIDTH;
+      const scaleY = renderHeight / FRAME_HEIGHT;
+      sourceContext.setTransform(1, 0, 0, 1, 0, 0);
+      outputContext.setTransform(1, 0, 0, 1, 0, 0);
+      sourceContext.imageSmoothingEnabled = true;
+      sourceContext.imageSmoothingQuality = "high";
+      outputContext.imageSmoothingEnabled = true;
+      outputContext.imageSmoothingQuality = "high";
+
       if (feedMode === "demo") {
         sceneContext.clearRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
         drawHighwayScene(sceneContext);
-        sourceContext.clearRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
-        sourceContext.drawImage(demoCanvas, 0, 0);
+        sourceContext.clearRect(0, 0, renderWidth, renderHeight);
+        sourceContext.drawImage(demoCanvas, 0, 0, renderWidth, renderHeight);
         drawFogOverlay(sourceContext, 86);
-        outputContext.clearRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+        outputContext.clearRect(0, 0, renderWidth, renderHeight);
         outputContext.filter = "grayscale(100%) contrast(195%) brightness(84%)";
-        outputContext.drawImage(demoCanvas, 0, 0);
+        outputContext.drawImage(demoCanvas, 0, 0, renderWidth, renderHeight);
         outputContext.filter = "none";
         detectorContext.clearRect(0, 0, DETECTION_WIDTH, DETECTION_HEIGHT);
         detectorContext.drawImage(
@@ -633,11 +663,11 @@ export default function CorridorFogGlarePage() {
         );
       } else if (video) {
         sourceContext.filter = "none";
-        sourceContext.drawImage(video, 0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+        sourceContext.drawImage(video, 0, 0, renderWidth, renderHeight);
         drawFogOverlay(sourceContext, fogPercent);
 
         outputContext.filter = getEnhancementFilter(dehazeStrength);
-        outputContext.drawImage(video, 0, 0, FRAME_WIDTH, FRAME_HEIGHT);
+        outputContext.drawImage(video, 0, 0, renderWidth, renderHeight);
         outputContext.filter = "none";
 
         detectorContext.drawImage(
@@ -649,6 +679,7 @@ export default function CorridorFogGlarePage() {
         );
       }
 
+      outputContext.setTransform(scaleX, 0, 0, scaleY, 0, 0);
       const recaptureBackground =
         feedMode === "webcam" &&
         (backgroundBaselineRef.current === null ||
@@ -939,16 +970,16 @@ export default function CorridorFogGlarePage() {
           <div className="relative aspect-video overflow-hidden rounded-lg border border-white/10 bg-[#11181D]">
             <canvas
               ref={rawCanvasRef}
-              width={FRAME_WIDTH}
-              height={FRAME_HEIGHT}
+              width={1280}
+              height={720}
               aria-label="Raw webcam feed with simulated fog"
               className="absolute inset-0 h-full w-full object-cover"
               style={{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }}
             />
             <canvas
               ref={enhancedCanvasRef}
-              width={FRAME_WIDTH}
-              height={FRAME_HEIGHT}
+              width={1280}
+              height={720}
               aria-label="Dehazed webcam feed with neon Sobel edge contours and detected object"
               className="absolute inset-0 h-full w-full object-cover"
               style={{ clipPath: `inset(0 0 0 ${splitPercent}%)` }}

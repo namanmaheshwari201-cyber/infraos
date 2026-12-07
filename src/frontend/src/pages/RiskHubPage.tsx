@@ -14,7 +14,6 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { toast } from "sonner";
 import {
   CartesianGrid,
   Cell,
@@ -28,6 +27,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { toast } from "sonner";
 import { useRiskAlerts } from "../context/RiskAlertContext";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -440,12 +440,7 @@ function exportRiskSnapshot() {
 // ── Main Component ─────────────────────────────────────────────────────────────
 export default function RiskHubPage() {
   const navigate = useNavigate();
-  const {
-    incidents,
-    clearIncidents,
-    markIncidentsRead,
-    updateIncidentStatus,
-  } =
+  const { incidents, clearIncidents, markIncidentsRead, updateIncidentStatus } =
     useRiskAlerts();
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [detailProject, setDetailProject] = useState<RiskProject | null>(null);
@@ -642,15 +637,18 @@ export default function RiskHubPage() {
                         ? "Visibility alert"
                         : incident.kind === "acoustic-integrity"
                           ? "Acoustic tap record"
-                        : "No snapshot"}
+                          : incident.kind === "schedule-mitigation"
+                            ? "Execution plan"
+                            : "No snapshot"}
                   </div>
                 )}
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span
                       className={
-                        incident.kind === "acoustic-integrity" &&
-                        incident.severity === "INFO"
+                        (incident.kind === "acoustic-integrity" &&
+                          incident.severity === "INFO") ||
+                        incident.kind === "schedule-mitigation"
                           ? "badge-low"
                           : "badge-critical"
                       }
@@ -689,7 +687,9 @@ export default function RiskHubPage() {
                       ? incident.corridor
                       : incident.kind === "fog-glare"
                         ? incident.corridor
-                        : incident.project}
+                        : incident.kind === "schedule-mitigation"
+                          ? incident.project
+                          : incident.project}
                   </p>
                   <p className="mt-1 text-[10px] text-gray-400">
                     {new Date(incident.timestamp).toLocaleString("en-IN")} ·{" "}
@@ -699,9 +699,11 @@ export default function RiskHubPage() {
                         ? `${incident.gantry} · ${incident.source}`
                         : incident.kind === "acoustic-integrity"
                           ? `Acoustic Integrity Scan · ${incident.source}`
-                        : incident.source === "simulation"
-                          ? "Simulated event"
-                          : "Webcam alert"}
+                          : incident.kind === "schedule-mitigation"
+                            ? "Delay Prediction · selected mitigation plan"
+                            : incident.source === "simulation"
+                              ? "Simulated event"
+                              : "Webcam alert"}
                   </p>
                   <p className="mt-1 font-mono text-[10px] text-red-200">
                     {incident.kind === "satellite-encroachment"
@@ -710,7 +712,9 @@ export default function RiskHubPage() {
                         ? `Visibility at alert: ${incident.visibilityMeters}m · VMS ${incident.vmsWarning}`
                         : incident.kind === "acoustic-integrity"
                           ? `${incident.classification} response: ${incident.densityPct}% density · peak ${incident.peakHz} Hz · decay ${incident.decayMs} ms`
-                        : `Measured micro-shift: ${incident.measuredShiftMm.toFixed(1)} mm`}
+                          : incident.kind === "schedule-mitigation"
+                            ? `${incident.daysSaved} days saved · delay ${incident.originalDelayDays} → ${incident.netDelayDays} days · cost saved ₹${incident.costSavedCr.toFixed(1)} Cr`
+                            : `Measured micro-shift: ${incident.measuredShiftMm.toFixed(1)} mm`}
                   </p>
                   {incident.kind === "satellite-encroachment" && (
                     <p className="mt-1 text-[10px] text-amber-200">
@@ -725,13 +729,21 @@ export default function RiskHubPage() {
                   )}
                   {incident.kind === "acoustic-integrity" && (
                     <p className="mt-1 text-[10px] text-amber-200">
-                    Milestone payout: {incident.milestonePayout} ·{" "}
-                    {incident.concreteGrade} · {incident.velocityMps || "—"} m/s
-                    equivalent · RT20 {incident.decayMs} ms · Q-index{" "}
-                    {incident.qScore}/100 · L/M/H{" "}
-                    {incident.lowBandPct.toFixed(0)}/
-                    {incident.midBandPct.toFixed(0)}/
-                    {incident.highBandPct.toFixed(0)}% · qualified inspection required
+                      Milestone payout: {incident.milestonePayout} ·{" "}
+                      {incident.concreteGrade} · {incident.velocityMps || "—"}{" "}
+                      m/s equivalent · RT20 {incident.decayMs} ms · Q-index{" "}
+                      {incident.qScore}/100 · L/M/H{" "}
+                      {incident.lowBandPct.toFixed(0)}/
+                      {incident.midBandPct.toFixed(0)}/
+                      {incident.highBandPct.toFixed(0)}% · qualified inspection
+                      required
+                    </p>
+                  )}
+                  {incident.kind === "schedule-mitigation" && (
+                    <p className="mt-1 text-[10px] text-emerald-200">
+                      Selected: {incident.selectedMitigations.join(", ")} ·
+                      completion {incident.revisedCompletionDate} · revised
+                      overrun ₹{incident.revisedCostImpactCr.toFixed(1)} Cr
                     </p>
                   )}
                   <p className="mt-1 text-[10px] text-gray-300">

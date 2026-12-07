@@ -86,11 +86,32 @@ export interface AcousticIntegrityIncident {
   unread: boolean;
 }
 
+export interface ScheduleMitigationIncident {
+  kind: "schedule-mitigation";
+  id: string;
+  timestamp: string;
+  severity: "INFO";
+  severityScore: number;
+  project: string;
+  selectedMitigations: string[];
+  originalDelayDays: number;
+  netDelayDays: number;
+  daysSaved: number;
+  originalCostOverrunCr: number;
+  revisedCostImpactCr: number;
+  costSavedCr: number;
+  revisedCompletionDate: string;
+  automatedAction: string;
+  status: "open" | "held" | "resolved";
+  unread: boolean;
+}
+
 export type RiskIncident =
   | LiveSafetyIncident
   | SatelliteEncroachmentIncident
   | FogGlareIncident
-  | AcousticIntegrityIncident;
+  | AcousticIntegrityIncident
+  | ScheduleMitigationIncident;
 
 interface RiskAlertContextValue {
   incidents: RiskIncident[];
@@ -105,6 +126,9 @@ interface RiskAlertContextValue {
   ) => boolean;
   addAcousticIncident: (
     incident: Omit<AcousticIntegrityIncident, "status" | "unread" | "kind">,
+  ) => boolean;
+  addScheduleMitigationIncident: (
+    incident: Omit<ScheduleMitigationIncident, "status" | "unread" | "kind">,
   ) => boolean;
   clearIncidents: () => boolean;
   markIncidentsRead: () => void;
@@ -215,6 +239,31 @@ function isRiskIncident(value: unknown): value is RiskIncident {
       typeof incident.unread === "boolean"
     );
   }
+  if (incident.kind === "schedule-mitigation") {
+    return (
+      typeof incident.id === "string" &&
+      typeof incident.timestamp === "string" &&
+      incident.severity === "INFO" &&
+      typeof incident.severityScore === "number" &&
+      typeof incident.project === "string" &&
+      Array.isArray(incident.selectedMitigations) &&
+      incident.selectedMitigations.every(
+        (mitigation) => typeof mitigation === "string",
+      ) &&
+      typeof incident.originalDelayDays === "number" &&
+      typeof incident.netDelayDays === "number" &&
+      typeof incident.daysSaved === "number" &&
+      typeof incident.originalCostOverrunCr === "number" &&
+      typeof incident.revisedCostImpactCr === "number" &&
+      typeof incident.costSavedCr === "number" &&
+      typeof incident.revisedCompletionDate === "string" &&
+      typeof incident.automatedAction === "string" &&
+      (incident.status === "open" ||
+        incident.status === "held" ||
+        incident.status === "resolved") &&
+      typeof incident.unread === "boolean"
+    );
+  }
   return isLiveSafetyIncident(value);
 }
 
@@ -305,14 +354,28 @@ export function RiskAlertProvider({ children }: { children: ReactNode }) {
 
   const addAcousticIncident = useCallback(
     (
-      incident: Omit<
-        AcousticIntegrityIncident,
-        "status" | "unread" | "kind"
-      >,
+      incident: Omit<AcousticIntegrityIncident, "status" | "unread" | "kind">,
     ) => {
       const created: AcousticIntegrityIncident = {
         ...incident,
         kind: "acoustic-integrity",
+        status: "open",
+        unread: true,
+      };
+      return commitIncidents(
+        [created, ...incidentsRef.current].slice(0, MAX_STORED_ALERTS),
+      );
+    },
+    [commitIncidents],
+  );
+
+  const addScheduleMitigationIncident = useCallback(
+    (
+      incident: Omit<ScheduleMitigationIncident, "status" | "unread" | "kind">,
+    ) => {
+      const created: ScheduleMitigationIncident = {
+        ...incident,
+        kind: "schedule-mitigation",
         status: "open",
         unread: true,
       };
@@ -384,6 +447,7 @@ export function RiskAlertProvider({ children }: { children: ReactNode }) {
         addSatelliteIncident,
         addFogGlareIncident,
         addAcousticIncident,
+        addScheduleMitigationIncident,
         clearIncidents,
         markIncidentsRead,
         updateIncidentStatus,

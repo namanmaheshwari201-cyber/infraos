@@ -23,6 +23,7 @@ import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Checkbox } from "../components/ui/checkbox";
 import { useOrg } from "../context/OrgContext";
+import { useRiskAlerts } from "../context/RiskAlertContext";
 import { getOrgData } from "../data/orgData";
 
 interface WeatherDay {
@@ -32,6 +33,7 @@ interface WeatherDay {
   maxWindKmh: number;
   minVisibilityKm: number;
   fogHours: number;
+  weatherCode: number;
 }
 
 interface WeatherForecast {
@@ -272,18 +274,22 @@ const MITIGATIONS: MitigationOption[] = [
   },
 ];
 
-function getFallbackForecast(project: ProjectProfile): WeatherForecast {
-  const start = new Date();
+function getFallbackForecast(
+  project: ProjectProfile,
+  todayKey = getLocalDateKey(new Date()),
+): WeatherForecast {
+  const start = new Date(`${todayKey}T12:00:00`);
   const days = project.fallbackRain.map((rainMm, index) => {
     const date = new Date(start);
     date.setDate(start.getDate() + index);
     return {
-      date: date.toISOString().slice(0, 10),
+      date: getLocalDateKey(date),
       rainMm,
       maxTempC: 28 + ((index + project.id.length) % 8),
       maxWindKmh: 16 + ((index * 3 + project.id.length) % 21),
       minVisibilityKm: index === 3 ? 0.8 : 4.2 + (index % 4),
       fogHours: index === 3 ? 2 : 0,
+      weatherCode: index === 3 ? 45 : rainMm >= 10 ? 61 : 3,
     };
   });
   return {
@@ -292,6 +298,32 @@ function getFallbackForecast(project: ProjectProfile): WeatherForecast {
     message:
       "Illustrative fallback values are shown; live forecast data is unavailable.",
   };
+}
+
+function getLocalDateKey(date: Date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function getRollingDateKeys(todayKey: string) {
+  const start = new Date(`${todayKey}T12:00:00`);
+  return Array.from({ length: 7 }, (_, index) => {
+    const date = new Date(start);
+    date.setDate(start.getDate() + index);
+    return getLocalDateKey(date);
+  });
+}
+
+function formatForecastDate(date: string, todayKey: string) {
+  const parsedDate = new Date(`${date}T12:00:00`);
+  const formattedDate = parsedDate.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+  });
+  if (date === todayKey) return `Today • ${formattedDate}`;
+  return `${parsedDate.toLocaleDateString("en-US", { weekday: "short" })} • ${formattedDate}`;
 }
 
 function getSiteWorkHaltRisk(day: WeatherDay) {
@@ -310,11 +342,13 @@ function getSiteWorkHaltRisk(day: WeatherDay) {
 async function fetchForecast(
   project: ProjectProfile,
   signal: AbortSignal,
+  todayKey: string,
 ): Promise<WeatherForecast> {
   const params = new URLSearchParams({
     latitude: String(project.latitude),
     longitude: String(project.longitude),
-    daily: "precipitation_sum,temperature_2m_max,wind_speed_10m_max",
+    daily:
+      "temperature_2m_max,precipitation_sum,wind_speed_10m_max,weather_code",
     hourly: "visibility",
     forecast_days: "7",
     timezone: "auto",
@@ -333,6 +367,7 @@ async function fetchForecast(
       precipitation_sum?: number[];
       temperature_2m_max?: number[];
       wind_speed_10m_max?: number[];
+      weather_code?: number[];
     };
     hourly?: { time?: string[]; visibility?: number[] };
   };
@@ -343,38 +378,65 @@ async function fetchForecast(
     !precipitation_sum ||
     !temperature_2m_max ||
     !wind_speed_10m_max ||
+    !payload.daily?.weather_code ||
     time.length < 7 ||
     precipitation_sum.length < 7 ||
     temperature_2m_max.length < 7 ||
     wind_speed_10m_max.length < 7 ||
+    payload.daily.weather_code.length < 7 ||
     time.slice(0, 7).some((date) => typeof date !== "string") ||
     precipitation_sum.slice(0, 7).some((value) => !Number.isFinite(value)) ||
     temperature_2m_max.slice(0, 7).some((value) => !Number.isFinite(value)) ||
-    wind_speed_10m_max.slice(0, 7).some((value) => !Number.isFinite(value))
+    wind_speed_10m_max.slice(0, 7).some((value) => !Number.isFinite(value)) ||
+    payload.daily.weather_code
+      .slice(0, 7)
+      .some((value) => !Number.isFinite(value))
   ) {
     throw new Error("Forecast service returned incomplete daily data.");
   }
 
   const hourlyTimes = payload.hourly?.time ?? [];
   const hourlyVisibility = payload.hourly?.visibility ?? [];
-  const days = time.slice(0, 7).map((date, index) => {
-    const visibilityForDay = hourlyTimes.reduce<number[]>((values, hour, i) => {
-      if (hour.startsWith(date) && Number.isFinite(hourlyVisibility[i])) {
-        values.push(hourlyVisibility[i]);
-      }
-      return values;
-    }, []);
-    const minVisibilityMeters =
-      visibilityForDay.length > 0 ? Math.min(...visibilityForDay) : 10_000;
-    return {
-      date,
-      rainMm: precipitation_sum[index],
-      maxTempC: temperature_2m_max[index],
-      maxWindKmh: wind_speed_10m_max[index],
-      minVisibilityKm: minVisibilityMeters / 1000,
-      fogHours: visibilityForDay.filter((visibility) => visibility < 1000)
-        .length,
-    };
+  const fallbackDays = getFallbackForecast(project, todayKey).days;
+  const liveDays = new Map(
+    time.map((date, index) => {
+      const visibilityForDay = hourlyTimes.reduce<number[]>(
+        (values, hour, i) => {
+          if (hour.startsWith(date) && Number.isFinite(hourlyVisibility[i])) {
+            values.push(hourlyVisibility[i]);
+          }
+          return values;
+        },
+        [],
+      );
+      const minVisibilityMeters =
+        visibilityForDay.length > 0 ? Math.min(...visibilityForDay) : 10_000;
+      return [
+        date,
+        {
+          date,
+          rainMm: precipitation_sum[index],
+          maxTempC: temperature_2m_max[index],
+          maxWindKmh: wind_speed_10m_max[index],
+          minVisibilityKm: minVisibilityMeters / 1000,
+          fogHours: visibilityForDay.filter((visibility) => visibility < 1000)
+            .length,
+          weatherCode: payload.daily?.weather_code?.[index] ?? 0,
+        },
+      ] as const;
+    }),
+  );
+  const fallbackByDate = new Map(
+    fallbackDays.map((day) => [day.date, day] as const),
+  );
+  const days = getRollingDateKeys(todayKey).map((date) => {
+    const day = liveDays.get(date) ?? fallbackByDate.get(date);
+    if (!day) {
+      throw new Error(
+        "Forecast service could not provide the rolling 7-day window.",
+      );
+    }
+    return day;
   });
 
   return {
@@ -457,8 +519,10 @@ function RangeControl({
 
 export default function DelayPredictionPage() {
   const { selectedOrg } = useOrg();
+  const { addScheduleMitigationIncident } = useRiskAlerts();
   const orgData = getOrgData(selectedOrg.key);
   const [selectedProjectId, setSelectedProjectId] = useState(PROJECTS[0].id);
+  const [todayKey, setTodayKey] = useState(() => getLocalDateKey(new Date()));
   const [forecast, setForecast] = useState<WeatherForecast>(
     getFallbackForecast(PROJECTS[0]),
   );
@@ -479,6 +543,25 @@ export default function DelayPredictionPage() {
     PROJECTS.find((item) => item.id === selectedProjectId) ?? PROJECTS[0];
 
   useEffect(() => {
+    let timer: number;
+    function scheduleNextDayRefresh() {
+      const now = new Date();
+      const tomorrow = new Date(now);
+      tomorrow.setHours(24, 0, 0, 100);
+      timer = window.setTimeout(
+        () => {
+          setTodayKey(getLocalDateKey(new Date()));
+          scheduleNextDayRefresh();
+        },
+        Math.max(1, tomorrow.getTime() - now.getTime()),
+      );
+    }
+
+    scheduleNextDayRefresh();
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
     let timedOut = false;
@@ -487,16 +570,17 @@ export default function DelayPredictionPage() {
       controller.abort();
     }, 2500);
     setWeatherLoading(true);
-    setForecast(getFallbackForecast(project));
+    setPlanApplied(false);
+    setForecast(getFallbackForecast(project, todayKey));
 
-    void fetchForecast(project, controller.signal)
+    void fetchForecast(project, controller.signal, todayKey)
       .then((liveForecast) => {
         if (!cancelled) setForecast(liveForecast);
       })
       .catch((error: unknown) => {
         if (cancelled) return;
         setForecast({
-          ...getFallbackForecast(project),
+          ...getFallbackForecast(project, todayKey),
           message: timedOut
             ? "Open-Meteo did not respond within 2.5 seconds. Illustrative fallback values are shown."
             : error instanceof Error
@@ -514,7 +598,7 @@ export default function DelayPredictionPage() {
       window.clearTimeout(timeoutId);
       controller.abort();
     };
-  }, [project]);
+  }, [project, todayKey]);
 
   const weatherMetrics = useMemo(() => {
     const rainTotal = forecast.days.reduce((sum, day) => sum + day.rainMm, 0);
@@ -605,11 +689,8 @@ export default function DelayPredictionPage() {
     (sum, option) => sum + option.costSavedCr,
     0,
   );
-  const netCostSavedCr =
-    grossDaysRecovered > 0
-      ? selectedCostSavedCr * (daysRecovered / grossDaysRecovered)
-      : 0;
   const estimatedOverrunCr = totalSlippageDays * project.dailyBurnCr;
+  const netCostSavedCr = Math.min(estimatedOverrunCr, selectedCostSavedCr);
   const revisedOverrunCr = Math.max(0, estimatedOverrunCr - netCostSavedCr);
 
   const driverScores: Record<DelayDriver, number> = {
@@ -677,6 +758,7 @@ export default function DelayPredictionPage() {
   function applyPreset(preset: ScenarioPreset) {
     setActivePreset(preset);
     setPlanApplied(false);
+    setSelectedMitigations([]);
     setStress({
       rainfallIntensity: 1,
       materialLeadTimeDelayDays: preset === "steel" ? 14 : 0,
@@ -717,17 +799,43 @@ export default function DelayPredictionPage() {
   function toggleMitigation(id: string, checked: boolean) {
     setSelectedMitigations((current) =>
       checked
-        ? [...current, id]
+        ? current.includes(id)
+          ? current
+          : [...current, id]
         : current.filter((selectedId) => selectedId !== id),
     );
     setPlanApplied(false);
   }
 
   function applySelectedPlan() {
+    const now = new Date();
+    const created = addScheduleMitigationIncident({
+      id: `schedule-mitigation-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
+      timestamp: now.toISOString(),
+      severity: "INFO",
+      severityScore: Math.min(
+        100,
+        Math.round((daysRecovered / Math.max(1, totalSlippageDays)) * 100),
+      ),
+      project: project.name,
+      selectedMitigations: selectedOptions.map((option) => option.title),
+      originalDelayDays: totalSlippageDays,
+      netDelayDays: revisedSlippageDays,
+      daysSaved: daysRecovered,
+      originalCostOverrunCr: estimatedOverrunCr,
+      revisedCostImpactCr: revisedOverrunCr,
+      costSavedCr: netCostSavedCr,
+      revisedCompletionDate: formatCompletionDate(
+        project.targetDate,
+        revisedSlippageDays,
+      ),
+      automatedAction:
+        "Selected mitigation scenario saved to the Risk Hub for execution review.",
+    });
+    if (!created) return;
     setPlanApplied(true);
     toast.success("Mitigation plan applied to this scenario", {
-      description:
-        "Updated forecast reflects this local simulation; no project records were changed.",
+      description: `${daysRecovered} days and ₹${netCostSavedCr.toFixed(1)} Cr saved. Scenario logged to Risk Hub.`,
     });
   }
 
@@ -797,7 +905,7 @@ export default function DelayPredictionPage() {
         <MetricCard
           label="Predicted Delay (Days)"
           value={`${totalSlippageDays} days`}
-          detail={`${daysRecovered} days recovered by selected mitigations`}
+          detail={`Original ${totalSlippageDays}d · mitigated ${revisedSlippageDays}d · −${daysRecovered}d saved`}
           tone={totalSlippageDays > 30 ? "critical" : "warning"}
           icon={CalendarDays}
         />
@@ -813,7 +921,7 @@ export default function DelayPredictionPage() {
           value={`₹${estimatedOverrunCr.toFixed(1)} Cr`}
           detail={
             selectedOptions.length > 0
-              ? `After plan: ₹${revisedOverrunCr.toFixed(1)} Cr`
+              ? `Original ₹${estimatedOverrunCr.toFixed(1)} Cr · revised ₹${revisedOverrunCr.toFixed(1)} Cr · ₹${netCostSavedCr.toFixed(1)} Cr saved`
               : `${project.dailyBurnCr.toFixed(2)} Cr / schedule day`
           }
           tone="critical"
@@ -899,11 +1007,7 @@ export default function DelayPredictionPage() {
                     className="rounded-md border border-border/50 bg-black/20 p-3"
                   >
                     <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
-                      {formatDate(day.date, {
-                        weekday: "short",
-                        day: "2-digit",
-                        month: "short",
-                      })}
+                      {formatForecastDate(day.date, todayKey)}
                     </p>
                     <p className="mt-2 font-mono text-lg font-semibold text-white">
                       {day.maxTempC.toFixed(1)}°C
@@ -1260,38 +1364,56 @@ export default function DelayPredictionPage() {
             return (
               <div
                 key={option.id}
-                className={`flex cursor-pointer gap-3 rounded-lg border p-3 transition-smooth ${
+                className={`flex gap-3 rounded-lg border p-3 transition-smooth ${
                   checked
                     ? "border-primary/50 bg-primary/5"
                     : "border-border/50 bg-black/20 hover:border-primary/25"
                 }`}
               >
-                <Checkbox
-                  checked={checked}
-                  onCheckedChange={(value) =>
-                    toggleMitigation(option.id, value === true)
-                  }
-                  aria-label={`Select mitigation: ${option.title}`}
-                  data-ocid={`delay_prediction.mitigation.${index + 1}`}
-                  className="mt-0.5"
-                />
-                <span className="min-w-0 flex-1">
-                  <span className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-gray-100">
-                      {index + 1}. {option.title}
+                <label
+                  htmlFor={`mitigation-${option.id}`}
+                  className="flex min-w-0 flex-1 cursor-pointer gap-3"
+                >
+                  <Checkbox
+                    id={`mitigation-${option.id}`}
+                    checked={checked}
+                    onCheckedChange={(value) =>
+                      toggleMitigation(option.id, value === true)
+                    }
+                    aria-label={`Select mitigation: ${option.title}`}
+                    data-ocid={`delay_prediction.mitigation.${index + 1}`}
+                    className="mt-0.5"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-gray-100">
+                        {index + 1}. {option.title}
+                      </span>
+                      <span className="font-mono text-xs text-emerald-300">
+                        −{option.daysRecovered} days
+                      </span>
                     </span>
-                    <span className="font-mono text-xs text-emerald-300">
-                      −{option.daysRecovered} days
+                    <span className="mt-1 block text-[11px] leading-relaxed text-gray-400">
+                      {option.rationale}
+                    </span>
+                    <span className="mt-1 block text-[10px] text-gray-500">
+                      Driver: {option.driver} · saves ₹
+                      {option.costSavedCr.toFixed(1)} Cr
                     </span>
                   </span>
-                  <span className="mt-1 block text-[11px] leading-relaxed text-gray-400">
-                    {option.rationale}
-                  </span>
-                  <span className="mt-1 block text-[10px] text-gray-500">
-                    Driver: {option.driver} · saves ₹
-                    {option.costSavedCr.toFixed(1)} Cr
-                  </span>
-                </span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => toggleMitigation(option.id, !checked)}
+                  aria-pressed={checked}
+                  className={`self-start rounded border px-2.5 py-1.5 text-[10px] font-semibold transition-colors ${
+                    checked
+                      ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-200"
+                      : "border-white/10 text-gray-300 hover:border-primary/40"
+                  }`}
+                >
+                  {checked ? "Applied" : "Select"}
+                </button>
               </div>
             );
           })}
@@ -1299,10 +1421,13 @@ export default function DelayPredictionPage() {
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border/50 pt-4">
           <div className="flex flex-wrap gap-5">
             <div>
-              <p className="text-label">Days recovered</p>
+              <p className="text-label">Original predicted delay</p>
               <p className="mt-1 font-mono text-lg font-semibold text-emerald-300">
-                {daysRecovered}
+                {totalSlippageDays} days
               </p>
+              <span className="mt-1 inline-flex rounded bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
+                −{daysRecovered} Days Saved
+              </span>
             </div>
             <div>
               <p className="text-label">Net delay remaining</p>
@@ -1311,10 +1436,13 @@ export default function DelayPredictionPage() {
               </p>
             </div>
             <div>
-              <p className="text-label">Estimated cost saved</p>
+              <p className="text-label">Revised cost impact</p>
               <p className="mt-1 font-mono text-lg font-semibold text-emerald-300">
-                ₹{netCostSavedCr.toFixed(1)} Cr
+                ₹{revisedOverrunCr.toFixed(1)} Cr
               </p>
+              <span className="mt-1 inline-flex rounded bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
+                ₹{netCostSavedCr.toFixed(1)} Cr Saved
+              </span>
             </div>
             <div>
               <p className="text-label">Revised completion</p>
@@ -1323,6 +1451,50 @@ export default function DelayPredictionPage() {
               </p>
             </div>
           </div>
+          <div className="mt-4 w-full">
+            <div className="mb-1 flex justify-between text-[10px] text-gray-400">
+              <span>Schedule risk reduction</span>
+              <span>
+                {totalSlippageDays > 0
+                  ? Math.round((daysRecovered / totalSlippageDays) * 100)
+                  : 0}
+                %
+              </span>
+            </div>
+            <div
+              className="h-2 overflow-hidden rounded-full bg-white/10"
+              role="progressbar"
+              tabIndex={0}
+              aria-label="Schedule risk reduction"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={
+                totalSlippageDays > 0
+                  ? Math.round((daysRecovered / totalSlippageDays) * 100)
+                  : 0
+              }
+            >
+              <div
+                className="h-full rounded-full bg-emerald-400 transition-[width]"
+                style={{
+                  width: `${
+                    totalSlippageDays > 0
+                      ? (daysRecovered / totalSlippageDays) * 100
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+          {planApplied && (
+            <output
+              aria-label="Mitigation plan confirmation"
+              className="mt-4 w-full rounded-md border border-emerald-400/30 bg-emerald-400/10 px-3 py-2 text-xs font-semibold text-emerald-200"
+            >
+              Selected execution plan saved to Risk Hub · {daysRecovered} days
+              recovered · ₹{netCostSavedCr.toFixed(1)} Cr saved.
+            </output>
+          )}
           <button
             type="button"
             onClick={applySelectedPlan}
@@ -1331,7 +1503,9 @@ export default function DelayPredictionPage() {
             data-ocid="delay_prediction.apply_plan"
           >
             <Check size={15} />
-            {planApplied ? "Mitigation Plan Applied" : "Apply Mitigation Plan"}
+            {planApplied
+              ? "Plan Applied to Execution"
+              : "Apply Selected Mitigations to Execution Plan"}
           </button>
         </div>
         <p className="mt-3 text-[10px] text-gray-500">

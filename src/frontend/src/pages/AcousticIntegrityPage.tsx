@@ -37,10 +37,12 @@ type TapResult = AcousticMetrics & {
 };
 
 type ImpactSample = { elapsedMs: number; rms: number };
-type AcousticSignature = Pick<
-  AcousticMetrics,
-  "centroidHz" | "zeroCrossingRate" | "decayMs"
->;
+type AcousticSignature = {
+  peakFrequencyHz: number;
+  spectralCentroidHz: number;
+  ringDownDecayMs: number;
+  lowToHighEnergyRatio: number;
+};
 type CalibrationStore = {
   solidBaseline: AcousticSignature | null;
   hollowBaseline: AcousticSignature | null;
@@ -64,19 +66,10 @@ type SpectralMetrics = Pick<
 
 const FFT_SIZE = 2048;
 const CLASSIFICATION_WINDOW_MS = 40;
-const IMPACT_WINDOW_MS = 140;
-const TAP_COOLDOWN_MS = 450;
+const IMPACT_WINDOW_MS = 180;
+const TAP_COOLDOWN_MS = 650;
 const AMBIENT_CALIBRATION_MS = 1500;
-const DEFAULT_SOLID_SIGNATURE: AcousticSignature = {
-  centroidHz: 2840,
-  zeroCrossingRate: 0.2,
-  decayMs: 34,
-};
-const DEFAULT_HOLLOW_SIGNATURE: AcousticSignature = {
-  centroidHz: 680,
-  zeroCrossingRate: 0.08,
-  decayMs: 88,
-};
+const REFERENCE_SECOND_TAP_WINDOW_MS = 1200;
 const CALIBRATION_STORAGE_KEY = "infraos_acoustic_calibration_v1";
 const EMPTY_CALIBRATION: CalibrationStore = {
   solidBaseline: null,
@@ -84,17 +77,44 @@ const EMPTY_CALIBRATION: CalibrationStore = {
   ambientNoiseFloor: null,
 };
 
-function isAcousticSignature(value: unknown): value is AcousticSignature {
-  if (typeof value !== "object" || value === null) return false;
+function parseAcousticSignature(
+  value: unknown,
+  kind: TapKind,
+): AcousticSignature | null {
+  if (typeof value !== "object" || value === null) return null;
   const signature = value as Record<string, unknown>;
-  return (
-    typeof signature.centroidHz === "number" &&
-    Number.isFinite(signature.centroidHz) &&
-    typeof signature.zeroCrossingRate === "number" &&
-    Number.isFinite(signature.zeroCrossingRate) &&
-    typeof signature.decayMs === "number" &&
-    Number.isFinite(signature.decayMs)
-  );
+  const isFiniteNumber = (candidate: unknown): candidate is number =>
+    typeof candidate === "number" && Number.isFinite(candidate);
+
+  if (
+    isFiniteNumber(signature.peakFrequencyHz) &&
+    isFiniteNumber(signature.spectralCentroidHz) &&
+    isFiniteNumber(signature.ringDownDecayMs) &&
+    isFiniteNumber(signature.lowToHighEnergyRatio)
+  ) {
+    return {
+      peakFrequencyHz: signature.peakFrequencyHz,
+      spectralCentroidHz: signature.spectralCentroidHz,
+      ringDownDecayMs: signature.ringDownDecayMs,
+      lowToHighEnergyRatio: signature.lowToHighEnergyRatio,
+    };
+  }
+
+  // Migrate signatures saved by the earlier three-feature calibration format.
+  if (
+    isFiniteNumber(signature.centroidHz) &&
+    isFiniteNumber(signature.decayMs)
+  ) {
+    return {
+      peakFrequencyHz: isFiniteNumber(signature.peakHz)
+        ? signature.peakHz
+        : signature.centroidHz,
+      spectralCentroidHz: signature.centroidHz,
+      ringDownDecayMs: signature.decayMs,
+      lowToHighEnergyRatio: kind === "solid" ? 1 / 2.8 : 1 / 0.16,
+    };
+  }
+  return null;
 }
 
 function readCalibration(): CalibrationLoad {
@@ -113,15 +133,11 @@ function readCalibration(): CalibrationLoad {
     const solidBaseline =
       values.solidBaseline === null
         ? null
-        : isAcousticSignature(values.solidBaseline)
-          ? values.solidBaseline
-          : null;
+        : parseAcousticSignature(values.solidBaseline, "solid");
     const hollowBaseline =
       values.hollowBaseline === null
         ? null
-        : isAcousticSignature(values.hollowBaseline)
-          ? values.hollowBaseline
-          : null;
+        : parseAcousticSignature(values.hollowBaseline, "hollow");
     const ambientNoiseFloor =
       values.ambientNoiseFloor === null
         ? null
@@ -231,85 +247,64 @@ function measureZeroCrossingRate(
   return crossings / Math.max(1, sampleCount - 1);
 }
 
-function hasFastAttack(
-  timeDomain: Float32Array<ArrayBuffer>,
-  sampleRate: number,
-  threshold: number,
-) {
-  const windowSize = Math.max(1, Math.floor(sampleRate * 0.005));
-  const analysisLength = Math.floor((sampleRate * 45) / 1000);
-  const start = Math.max(0, timeDomain.length - analysisLength);
-  const windowRms: number[] = [];
-  for (
-    let windowStart = start;
-    windowStart < timeDomain.length;
-    windowStart += windowSize
-  ) {
-    const windowEnd = Math.min(timeDomain.length, windowStart + windowSize);
-    let sumSquares = 0;
-    for (let index = windowStart; index < windowEnd; index += 1) {
-      sumSquares += timeDomain[index] ** 2;
-    }
-    windowRms.push(
-      Math.sqrt(sumSquares / Math.max(1, windowEnd - windowStart)),
-    );
-  }
-
-  for (let index = 1; index < windowRms.length; index += 1) {
-    if (windowRms[index - 1] > threshold || windowRms[index] <= threshold) {
-      continue;
-    }
-    let peakWindow = index;
-    const attackEnd = Math.min(windowRms.length, index + 4);
-    for (let candidate = index + 1; candidate < attackEnd; candidate += 1) {
-      if (windowRms[candidate] > windowRms[peakWindow]) peakWindow = candidate;
-    }
-    if (peakWindow - index <= 3 && windowRms[peakWindow] > threshold)
-      return true;
-  }
-  return false;
-}
-
 function classifyImpact(
   signature: AcousticSignature,
   solidReference: AcousticSignature | null,
   hollowReference: AcousticSignature | null,
-): TapKind {
-  const solid = solidReference ?? DEFAULT_SOLID_SIGNATURE;
-  const hollow = hollowReference ?? DEFAULT_HOLLOW_SIGNATURE;
-  const distanceTo = (reference: AcousticSignature) =>
-    Math.sqrt(
-      ((signature.centroidHz - reference.centroidHz) / 3000) ** 2 +
-        ((signature.zeroCrossingRate - reference.zeroCrossingRate) / 0.2) ** 2 +
-        ((signature.decayMs - reference.decayMs) / IMPACT_WINDOW_MS) ** 2,
+): TapKind | null {
+  if (!solidReference || !hollowReference) return null;
+  const normalizedLogRatio = (ratio: number) =>
+    Math.log1p(ratio) / Math.log(1001);
+  const distanceTo = (reference: AcousticSignature) => {
+    const peakDistance =
+      (signature.peakFrequencyHz - reference.peakFrequencyHz) / 6500;
+    const centroidDistance =
+      (signature.spectralCentroidHz - reference.spectralCentroidHz) / 6500;
+    const decayDistance =
+      (signature.ringDownDecayMs - reference.ringDownDecayMs) /
+      IMPACT_WINDOW_MS;
+    const ratioDistance =
+      normalizedLogRatio(signature.lowToHighEnergyRatio) -
+      normalizedLogRatio(reference.lowToHighEnergyRatio);
+    return Math.sqrt(
+      (peakDistance ** 2 +
+        centroidDistance ** 2 +
+        decayDistance ** 2 +
+        ratioDistance ** 2) /
+        4,
     );
-  return distanceTo(solid) <= distanceTo(hollow) ? "solid" : "hollow";
+  };
+  return distanceTo(solidReference) <= distanceTo(hollowReference)
+    ? "solid"
+    : "hollow";
 }
 
-function isPercussiveImpact(
-  samples: ImpactSample[],
-  peakRms: number,
-  noiseFloor: number,
-  sensitivity: number,
-  fastAttack: boolean,
-) {
-  if (!fastAttack || peakRms <= noiseFloor * sensitivity || peakRms <= 0) {
-    return false;
-  }
-  const halfPeakEnergy = peakRms ** 2 * 0.5;
-  let consecutiveBelowThresholdSamples = 0;
-  for (const sample of samples) {
-    if (sample.elapsedMs <= 0 || sample.elapsedMs > IMPACT_WINDOW_MS) {
-      continue;
-    }
-    if (sample.rms ** 2 <= halfPeakEnergy) {
-      consecutiveBelowThresholdSamples += 1;
-      if (consecutiveBelowThresholdSamples >= 2) return true;
-    } else {
-      consecutiveBelowThresholdSamples = 0;
-    }
-  }
-  return false;
+function averageSignatures(signatures: AcousticSignature[]): AcousticSignature {
+  const count = signatures.length;
+  return {
+    peakFrequencyHz:
+      signatures.reduce((sum, item) => sum + item.peakFrequencyHz, 0) / count,
+    spectralCentroidHz:
+      signatures.reduce((sum, item) => sum + item.spectralCentroidHz, 0) /
+      count,
+    ringDownDecayMs:
+      signatures.reduce((sum, item) => sum + item.ringDownDecayMs, 0) / count,
+    lowToHighEnergyRatio:
+      signatures.reduce((sum, item) => sum + item.lowToHighEnergyRatio, 0) /
+      count,
+  };
+}
+
+function isPercussiveImpact(samples: ImpactSample[], peakRms: number) {
+  return (
+    peakRms > 0 &&
+    samples.some(
+      (sample) =>
+        sample.elapsedMs > 0 &&
+        sample.elapsedMs <= IMPACT_WINDOW_MS &&
+        sample.rms < peakRms * 0.4,
+    )
+  );
 }
 
 function calculateDecay(samples: ImpactSample[], peakRms: number) {
@@ -389,7 +384,7 @@ export default function AcousticIntegrityPage() {
   const [noiseFloor, setNoiseFloor] = useState(
     calibrationLoad.calibration.ambientNoiseFloor ?? 0.004,
   );
-  const [sensitivity, setSensitivity] = useState(3.2);
+  const [sensitivity, setSensitivity] = useState(1);
   const [calibrating, setCalibrating] = useState(false);
   const [calibrationComplete, setCalibrationComplete] = useState(
     calibrationLoad.calibration.ambientNoiseFloor !== null,
@@ -402,6 +397,7 @@ export default function AcousticIntegrityPage() {
   );
   const [pendingReference, setPendingReference] =
     useState<CalibrationTarget>(null);
+  const [referenceTapCount, setReferenceTapCount] = useState(0);
   const [liveRms, setLiveRms] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -416,6 +412,8 @@ export default function AcousticIntegrityPage() {
   const lastTapRef = useRef(0);
   const calibrationUntilRef = useRef(0);
   const calibrationSamplesRef = useRef<number[]>([]);
+  const referenceSamplesRef = useRef<AcousticSignature[]>([]);
+  const referenceLastTapAtRef = useRef(0);
   const initialNoiseSamplesRef = useRef<number[]>([]);
   const calibrationRef = useRef(calibrationLoad.calibration);
   const solidReferenceRef = useRef(calibrationLoad.calibration.solidBaseline);
@@ -424,9 +422,6 @@ export default function AcousticIntegrityPage() {
   const captureRef = useRef<{
     startedAt: number;
     peakRms: number;
-    noiseFloor: number;
-    sensitivity: number;
-    fastAttack: boolean;
     samples: ImpactSample[];
     spectrumPower: Float64Array<ArrayBuffer>;
     spectrumFrames: number;
@@ -450,6 +445,41 @@ export default function AcousticIntegrityPage() {
       });
     }
   }, []);
+
+  const finishReferenceCalibration = useCallback(
+    (target: Exclude<CalibrationTarget, null>) => {
+      const signature = averageSignatures(referenceSamplesRef.current);
+      if (target === "solid") {
+        solidReferenceRef.current = signature;
+        setSolidReference(signature);
+        persistCalibration({
+          ...calibrationRef.current,
+          solidBaseline: signature,
+        });
+      } else {
+        hollowReferenceRef.current = signature;
+        setHollowReference(signature);
+        persistCalibration({
+          ...calibrationRef.current,
+          hollowBaseline: signature,
+        });
+      }
+      pendingReferenceRef.current = null;
+      referenceSamplesRef.current = [];
+      referenceLastTapAtRef.current = 0;
+      setReferenceTapCount(0);
+      setPendingReference(null);
+      toast.success(
+        target === "solid"
+          ? "Solid reference calibrated"
+          : "Hollow reference calibrated",
+        {
+          description: `${signature.peakFrequencyHz.toFixed(0)} Hz peak · ${signature.spectralCentroidHz.toFixed(0)} Hz centroid · ${signature.ringDownDecayMs.toFixed(0)} ms ring-down`,
+        },
+      );
+    },
+    [persistCalibration],
+  );
 
   const recordInspection = useCallback(
     (type: TapKind, metrics: AcousticMetrics, source: TapSource) => {
@@ -514,6 +544,34 @@ export default function AcousticIntegrityPage() {
       });
     }
   }, [calibrationLoad.error]);
+
+  useEffect(() => {
+    function syncCalibration(event: StorageEvent) {
+      if (event.key !== CALIBRATION_STORAGE_KEY && event.key !== null) {
+        return;
+      }
+      const loaded = readCalibration();
+      if (loaded.error) {
+        toast.error("Could not sync acoustic calibration.", {
+          description: loaded.error,
+        });
+        return;
+      }
+      calibrationRef.current = loaded.calibration;
+      setSavedCalibration(loaded.calibration);
+      solidReferenceRef.current = loaded.calibration.solidBaseline;
+      hollowReferenceRef.current = loaded.calibration.hollowBaseline;
+      setSolidReference(loaded.calibration.solidBaseline);
+      setHollowReference(loaded.calibration.hollowBaseline);
+      const syncedNoiseFloor = loaded.calibration.ambientNoiseFloor ?? 0.004;
+      noiseFloorRef.current = syncedNoiseFloor;
+      setNoiseFloor(syncedNoiseFloor);
+      setCalibrationComplete(loaded.calibration.ambientNoiseFloor !== null);
+    }
+
+    window.addEventListener("storage", syncCalibration);
+    return () => window.removeEventListener("storage", syncCalibration);
+  }, []);
 
   useEffect(() => {
     sensitivityRef.current = sensitivity;
@@ -628,9 +686,6 @@ export default function AcousticIntegrityPage() {
           const validImpact = isPercussiveImpact(
             capture.samples,
             capture.peakRms,
-            capture.noiseFloor,
-            capture.sensitivity,
-            capture.fastAttack,
           );
           if (validImpact) {
             const decayMs = calculateDecay(capture.samples, capture.peakRms);
@@ -648,47 +703,55 @@ export default function AcousticIntegrityPage() {
             );
             spectral.zeroCrossingRate = capture.zeroCrossingRate;
             const signature: AcousticSignature = {
-              centroidHz: spectral.centroidHz,
-              zeroCrossingRate: spectral.zeroCrossingRate,
-              decayMs,
+              peakFrequencyHz: spectral.peakHz,
+              spectralCentroidHz: spectral.centroidHz,
+              ringDownDecayMs: decayMs,
+              lowToHighEnergyRatio:
+                spectral.lowBandPct / Math.max(spectral.highBandPct, 0.01),
             };
 
             const target = pendingReferenceRef.current;
             if (target === "solid") {
-              solidReferenceRef.current = signature;
-              setSolidReference(signature);
-              persistCalibration({
-                ...calibrationRef.current,
-                solidBaseline: signature,
-              });
-              pendingReferenceRef.current = null;
-              setPendingReference(null);
-              toast.success("Solid reference calibrated", {
-                description: `Centroid ${Math.round(signature.centroidHz)} Hz · ZCR ${signature.zeroCrossingRate.toFixed(3)} · decay ${signature.decayMs} ms`,
-              });
+              referenceSamplesRef.current.push(signature);
+              referenceLastTapAtRef.current = now;
+              setReferenceTapCount(referenceSamplesRef.current.length);
+              if (referenceSamplesRef.current.length >= 2) {
+                finishReferenceCalibration(target);
+              } else {
+                toast.info("First solid reference tap recorded", {
+                  description:
+                    "Tap once more within 1.2 seconds to average two taps, or wait to save this tap.",
+                });
+              }
             } else if (target === "hollow") {
-              hollowReferenceRef.current = signature;
-              setHollowReference(signature);
-              persistCalibration({
-                ...calibrationRef.current,
-                hollowBaseline: signature,
-              });
-              pendingReferenceRef.current = null;
-              setPendingReference(null);
-              toast.success("Hollow reference calibrated", {
-                description: `Centroid ${Math.round(signature.centroidHz)} Hz · ZCR ${signature.zeroCrossingRate.toFixed(3)} · decay ${signature.decayMs} ms`,
-              });
+              referenceSamplesRef.current.push(signature);
+              referenceLastTapAtRef.current = now;
+              setReferenceTapCount(referenceSamplesRef.current.length);
+              if (referenceSamplesRef.current.length >= 2) {
+                finishReferenceCalibration(target);
+              } else {
+                toast.info("First hollow reference tap recorded", {
+                  description:
+                    "Tap once more within 1.2 seconds to average two taps, or wait to save this tap.",
+                });
+              }
             } else {
               const type = classifyImpact(
                 signature,
                 solidReferenceRef.current,
                 hollowReferenceRef.current,
               );
-              recordInspection(
-                type,
-                createMetrics(type, spectral, decayMs),
-                "microphone",
-              );
+              if (type === null) {
+                toast.warning(
+                  "Calibrate both solid and hollow references before live classification.",
+                );
+              } else {
+                recordInspection(
+                  type,
+                  createMetrics(type, spectral, decayMs),
+                  "microphone",
+                );
+              }
             }
           }
           captureRef.current = null;
@@ -698,19 +761,14 @@ export default function AcousticIntegrityPage() {
         calibrationUntilRef.current === 0 &&
         now - initialStartedAt >= 1200 &&
         now - lastTapRef.current >= TAP_COOLDOWN_MS &&
-        currentRms > noiseFloorRef.current * sensitivityRef.current &&
+        currentRms >
+          Math.max(0.08, noiseFloorRef.current * 6.5) *
+            sensitivityRef.current &&
         currentRms > Math.max(noiseFloorRef.current, previousRms) * 1.8
       ) {
         const nextCapture = {
           startedAt: now,
           peakRms: currentRms,
-          noiseFloor: noiseFloorRef.current,
-          sensitivity: sensitivityRef.current,
-          fastAttack: hasFastAttack(
-            timeDomain,
-            activeAnalyser.context.sampleRate,
-            noiseFloorRef.current * sensitivityRef.current,
-          ),
           samples: [{ elapsedMs: 0, rms: currentRms }],
           spectrumPower: new Float64Array(activeAnalyser.frequencyBinCount),
           spectrumFrames: 0,
@@ -729,6 +787,16 @@ export default function AcousticIntegrityPage() {
         nextCapture.spectrumFrames += 1;
         captureRef.current = nextCapture;
         lastTapRef.current = now;
+      }
+
+      const pendingTarget = pendingReferenceRef.current;
+      if (
+        pendingTarget &&
+        referenceSamplesRef.current.length === 1 &&
+        !captureRef.current &&
+        now - referenceLastTapAtRef.current >= REFERENCE_SECOND_TAP_WINDOW_MS
+      ) {
+        finishReferenceCalibration(pendingTarget);
       }
 
       activeAnalyser.getFloatFrequencyData(spectrum);
@@ -781,7 +849,12 @@ export default function AcousticIntegrityPage() {
       animationRef.current = null;
       captureRef.current = null;
     };
-  }, [microphoneActive, persistCalibration, recordInspection]);
+  }, [
+    finishReferenceCalibration,
+    microphoneActive,
+    recordInspection,
+    persistCalibration,
+  ]);
 
   useEffect(
     () => () => {
@@ -848,6 +921,9 @@ export default function AcousticIntegrityPage() {
     captureRef.current = null;
     calibrationUntilRef.current = 0;
     pendingReferenceRef.current = null;
+    referenceSamplesRef.current = [];
+    referenceLastTapAtRef.current = 0;
+    setReferenceTapCount(0);
     setPendingReference(null);
     const audioContext = audioContextRef.current;
     audioContextRef.current = null;
@@ -863,6 +939,9 @@ export default function AcousticIntegrityPage() {
       return;
     }
     pendingReferenceRef.current = null;
+    referenceSamplesRef.current = [];
+    referenceLastTapAtRef.current = 0;
+    setReferenceTapCount(0);
     setPendingReference(null);
     calibrationSamplesRef.current = [];
     calibrationUntilRef.current = performance.now() + AMBIENT_CALIBRATION_MS;
@@ -883,12 +962,15 @@ export default function AcousticIntegrityPage() {
     calibratingRef.current = false;
     setCalibrating(false);
     pendingReferenceRef.current = target;
+    referenceSamplesRef.current = [];
+    referenceLastTapAtRef.current = 0;
+    setReferenceTapCount(0);
     captureRef.current = null;
     setPendingReference(target);
     toast.info(
       target === "solid"
-        ? "Tap your solid desk surface once to record the reference."
-        : "Tap your hollow box or cup once to record the reference.",
+        ? "Tap your solid desk surface once or twice to record the reference."
+        : "Tap your hollow box or cup once or twice to record the reference.",
     );
   }
 
@@ -905,6 +987,9 @@ export default function AcousticIntegrityPage() {
       calibrationUntilRef.current = 0;
       calibratingRef.current = false;
       calibrationSamplesRef.current = [];
+      referenceSamplesRef.current = [];
+      referenceLastTapAtRef.current = 0;
+      setReferenceTapCount(0);
       captureRef.current = null;
       setPendingReference(null);
       setCalibrating(false);
@@ -1006,7 +1091,7 @@ export default function AcousticIntegrityPage() {
               Impact-Echo Analyzer
             </h2>
             <p className="mt-0.5 text-[9px] text-gray-500">
-              Web Audio API · FFT {FFT_SIZE} · 40 ms classification window · 140
+              Web Audio API · FFT {FFT_SIZE} · 40 ms classification window · 180
               ms transient window · browser-local processing
             </p>
           </div>
@@ -1053,23 +1138,24 @@ export default function AcousticIntegrityPage() {
             </div>
             <label className="rounded border border-white/5 bg-black/20 px-3 py-2.5">
               <span className="mb-2 flex justify-between text-[9px] font-semibold uppercase tracking-wider text-gray-400">
-                Mic sensitivity / threshold
+                Tap Trigger Sensitivity
                 <span className="font-mono text-primary">
                   {sensitivity.toFixed(1)}×
                 </span>
               </span>
               <input
                 type="range"
-                min="2"
-                max="8"
-                step="0.2"
+                min="1"
+                max="4"
+                step="0.1"
                 value={sensitivity}
                 onChange={(event) => setSensitivity(Number(event.target.value))}
                 className="w-full accent-cyan-400"
-                aria-label="Microphone transient threshold multiplier"
+                aria-label="Tap Trigger Sensitivity"
               />
               <span className="text-[9px] text-gray-500">
-                Tap triggers above noise floor × threshold (default 3.2×)
+                Threshold starts at max(0.08 RMS, noise floor × 6.5); increase
+                this in noisy rooms.
               </span>
             </label>
             <div className="flex flex-col justify-center gap-2 rounded border border-white/5 bg-black/20 p-3">
@@ -1102,9 +1188,14 @@ export default function AcousticIntegrityPage() {
                   className="btn-secondary min-h-9 px-3 text-[10px] disabled:opacity-50"
                 >
                   {pendingReference === "solid"
-                    ? "Tap solid surface to calibrate…"
+                    ? `Tap solid surface${referenceTapCount ? ` (${referenceTapCount}/2)` : ""}…`
                     : "Calibrate Solid Reference"}
                 </button>
+                {pendingReference === "solid" && (
+                  <span className="text-center text-[9px] text-gray-500">
+                    One tap saves after 1.2 seconds; a second tap is averaged.
+                  </span>
+                )}
                 <span
                   className={`mx-auto rounded border px-2 py-1 text-[9px] font-semibold ${
                     solidReference &&
@@ -1115,16 +1206,17 @@ export default function AcousticIntegrityPage() {
                 >
                   {solidReference &&
                   savedCalibration.solidBaseline === solidReference
-                    ? "Solid Signature Saved ✓"
+                    ? "Solid Saved ✓"
                     : solidReference
                       ? "Solid Calibrated · Not Saved"
                       : "Solid Not Calibrated"}
                 </span>
                 {solidReference && (
                   <span className="text-center text-[9px] text-gray-500">
-                    {Math.round(solidReference.centroidHz)} Hz · ZCR{" "}
-                    {solidReference.zeroCrossingRate.toFixed(3)} ·{" "}
-                    {solidReference.decayMs} ms
+                    Peak {Math.round(solidReference.peakFrequencyHz)} Hz ·
+                    centroid {Math.round(solidReference.spectralCentroidHz)} Hz
+                    · ring-down {Math.round(solidReference.ringDownDecayMs)} ms
+                    · low/high {solidReference.lowToHighEnergyRatio.toFixed(2)}
                   </span>
                 )}
               </div>
@@ -1140,9 +1232,14 @@ export default function AcousticIntegrityPage() {
                   className="btn-secondary min-h-9 px-3 text-[10px] disabled:opacity-50"
                 >
                   {pendingReference === "hollow"
-                    ? "Tap hollow object to calibrate…"
+                    ? `Tap hollow object${referenceTapCount ? ` (${referenceTapCount}/2)` : ""}…`
                     : "Calibrate Hollow Reference"}
                 </button>
+                {pendingReference === "hollow" && (
+                  <span className="text-center text-[9px] text-gray-500">
+                    One tap saves after 1.2 seconds; a second tap is averaged.
+                  </span>
+                )}
                 <span
                   className={`mx-auto rounded border px-2 py-1 text-[9px] font-semibold ${
                     hollowReference &&
@@ -1153,16 +1250,17 @@ export default function AcousticIntegrityPage() {
                 >
                   {hollowReference &&
                   savedCalibration.hollowBaseline === hollowReference
-                    ? "Hollow Signature Saved ✓"
+                    ? "Hollow Saved ✓"
                     : hollowReference
                       ? "Hollow Calibrated · Not Saved"
                       : "Hollow Not Calibrated"}
                 </span>
                 {hollowReference && (
                   <span className="text-center text-[9px] text-gray-500">
-                    {Math.round(hollowReference.centroidHz)} Hz · ZCR{" "}
-                    {hollowReference.zeroCrossingRate.toFixed(3)} ·{" "}
-                    {hollowReference.decayMs} ms
+                    Peak {Math.round(hollowReference.peakFrequencyHz)} Hz ·
+                    centroid {Math.round(hollowReference.spectralCentroidHz)} Hz
+                    · ring-down {Math.round(hollowReference.ringDownDecayMs)} ms
+                    · low/high {hollowReference.lowToHighEnergyRatio.toFixed(2)}
                   </span>
                 )}
               </div>
@@ -1294,7 +1392,7 @@ export default function AcousticIntegrityPage() {
         <p className="mt-2 text-[9px] text-gray-500">
           High-to-low energy ratio:{" "}
           {latestResult ? latestResult.highLowRatio.toFixed(2) : "—"}× ·
-          classification uses first-40 ms ZCR + spectral centroid.
+          classification compares four calibrated acoustic features.
         </p>
       </section>
 

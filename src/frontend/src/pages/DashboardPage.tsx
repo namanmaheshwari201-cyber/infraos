@@ -300,7 +300,9 @@ FY2023-24,33.8 km/day
             ? `${incident.gantry} · visibility ${incident.visibilityMeters}m · VMS ${incident.vmsWarning}`
             : incident.kind === "acoustic-integrity"
               ? `${incident.project} · hollow response (${incident.densityPct}% density)`
-            : `${incident.project} · ${incident.measuredShiftMm.toFixed(1)} mm shift detected`;
+              : incident.kind === "schedule-mitigation"
+                ? `${incident.project} · ${incident.daysSaved} schedule days recovered`
+                : `${incident.project} · ${incident.measuredShiftMm.toFixed(1)} mm shift detected`;
       return {
         id: incident.id,
         source:
@@ -310,15 +312,18 @@ FY2023-24,33.8 km/day
               ? "Corridor Fog & Glare Vision"
               : incident.kind === "acoustic-integrity"
                 ? "Acoustic Integrity Scan"
-                : "Live Safety Vision",
+                : incident.kind === "schedule-mitigation"
+                  ? "Delay Prediction"
+                  : "Live Safety Vision",
         message,
         time: new Date(incident.timestamp).toLocaleTimeString("en-IN", {
           hour: "2-digit",
           minute: "2-digit",
         }),
         severity:
-          incident.kind === "acoustic-integrity" &&
-          incident.severity === "INFO"
+          (incident.kind === "acoustic-integrity" &&
+            incident.severity === "INFO") ||
+          incident.kind === "schedule-mitigation"
             ? ("low" as const)
             : ("critical" as const),
         to: "/app/risk-hub" as const,

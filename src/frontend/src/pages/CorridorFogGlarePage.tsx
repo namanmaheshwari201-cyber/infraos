@@ -16,15 +16,11 @@ const DETECTION_WIDTH = 160;
 const DETECTION_HEIGHT = 90;
 const CELL_SIZE = 4;
 const MIN_OBJECT_LUMINANCE = 25;
-const MAX_OBJECT_LUMINANCE = 190;
-const MAX_NEIGHBOR_LUMINANCE = 190;
+const MAX_OBJECT_LUMINANCE = 205;
+const MAX_NEIGHBOR_LUMINANCE = 205;
 const MIN_BACKGROUND_DIFFERENCE = 45;
 const SOBEL_EDGE_THRESHOLD = 140;
 const MIN_FOREGROUND_AREA = 0.06;
-const BOX_CONFIRMATION_MS = 1000;
-const BOX_TRANSITION_MS = 300;
-const BOX_POSITION_TOLERANCE = 8;
-const BOX_SIZE_TOLERANCE = 0.15;
 const ALERT_COOLDOWN_MS = 30_000;
 
 type FeedMode = "offline" | "webcam" | "demo";
@@ -37,6 +33,19 @@ type DetectionRegion = {
   score: number;
 };
 
+function smoothRegion(
+  previous: DetectionRegion,
+  current: DetectionRegion,
+): DetectionRegion {
+  return {
+    minX: previous.minX * 0.65 + current.minX * 0.35,
+    minY: previous.minY * 0.65 + current.minY * 0.35,
+    maxX: previous.maxX * 0.65 + current.maxX * 0.35,
+    maxY: previous.maxY * 0.65 + current.maxY * 0.35,
+    score: current.score,
+  };
+}
+
 function drawFogOverlay(context: CanvasRenderingContext2D, strength: number) {
   if (strength <= 0) return;
   context.save();
@@ -48,9 +57,9 @@ function drawFogOverlay(context: CanvasRenderingContext2D, strength: number) {
 
 function getEnhancementFilter(strength: number) {
   const amount = strength / 100;
-  const contrast = 100 + 95 * amount;
-  const brightness = 100 - 20 * amount;
-  return `grayscale(${100 * amount}%) contrast(${contrast}%) brightness(${brightness}%)`;
+  const contrast = 100 + 65 * amount;
+  const brightness = 100 - 12 * amount;
+  return `contrast(${contrast}%) brightness(${brightness}%)`;
 }
 
 function findForegroundRegions(
@@ -295,6 +304,7 @@ function drawObjectBoundingBox(
     const height = region.maxY - region.minY;
     const cornerLength = Math.max(8, Math.min(20, width * 0.22, height * 0.22));
     context.beginPath();
+    context.strokeRect(region.minX, region.minY, width, height);
     context.moveTo(region.minX, region.minY + cornerLength);
     context.lineTo(region.minX, region.minY);
     context.lineTo(region.minX + cornerLength, region.minY);
@@ -418,52 +428,6 @@ function drawHighwayScene(context: CanvasRenderingContext2D) {
   context.fill();
 }
 
-function regionsMatch(first: DetectionRegion, second: DetectionRegion) {
-  const firstWidth = first.maxX - first.minX;
-  const firstHeight = first.maxY - first.minY;
-  const secondWidth = second.maxX - second.minX;
-  const secondHeight = second.maxY - second.minY;
-  const firstCenterX = (first.minX + first.maxX) / 2;
-  const firstCenterY = (first.minY + first.maxY) / 2;
-  const secondCenterX = (second.minX + second.maxX) / 2;
-  const secondCenterY = (second.minY + second.maxY) / 2;
-  return (
-    Math.abs(firstCenterX - secondCenterX) <= BOX_POSITION_TOLERANCE &&
-    Math.abs(firstCenterY - secondCenterY) <= BOX_POSITION_TOLERANCE &&
-    Math.abs(firstWidth - secondWidth) <=
-      Math.max(BOX_POSITION_TOLERANCE, firstWidth * BOX_SIZE_TOLERANCE) &&
-    Math.abs(firstHeight - secondHeight) <=
-      Math.max(BOX_POSITION_TOLERANCE, firstHeight * BOX_SIZE_TOLERANCE)
-  );
-}
-
-function interpolateRegion(
-  previous: DetectionRegion,
-  target: DetectionRegion,
-  progress: number,
-): DetectionRegion {
-  const easedProgress = progress * progress * (3 - 2 * progress);
-  const previousWidth = previous.maxX - previous.minX;
-  const previousHeight = previous.maxY - previous.minY;
-  const targetWidth = target.maxX - target.minX;
-  const targetHeight = target.maxY - target.minY;
-  const minX =
-    previous.minX * (1 - easedProgress) + target.minX * easedProgress;
-  const minY =
-    previous.minY * (1 - easedProgress) + target.minY * easedProgress;
-  const width =
-    previousWidth * (1 - easedProgress) + targetWidth * easedProgress;
-  const height =
-    previousHeight * (1 - easedProgress) + targetHeight * easedProgress;
-  return {
-    minX,
-    minY,
-    maxX: minX + width,
-    maxY: minY + height,
-    score: target.score,
-  };
-}
-
 function drawEdgeContours(
   outputContext: CanvasRenderingContext2D,
   edgeContext: CanvasRenderingContext2D,
@@ -503,19 +467,12 @@ export default function CorridorFogGlarePage() {
   const streamRef = useRef<MediaStream | null>(null);
   const rawCanvasRef = useRef<HTMLCanvasElement>(null);
   const enhancedCanvasRef = useRef<HTMLCanvasElement>(null);
+  const detectionOverlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef<number | null>(null);
   const lastAlertAtRef = useRef(0);
   const backgroundBaselineRef = useRef<Uint8Array | null>(null);
   const recalibrateBaselineRef = useRef(false);
   const lockedRegionRef = useRef<DetectionRegion | null>(null);
-  const candidateRegionRef = useRef<DetectionRegion | null>(null);
-  const candidateSinceRef = useRef<number | null>(null);
-  const missingSinceRef = useRef<number | null>(null);
-  const boxTransitionRef = useRef<{
-    from: DetectionRegion | null;
-    to: DetectionRegion;
-    startedAt: number;
-  } | null>(null);
 
   const pushVisibilityAlert = useCallback(() => {
     const now = Date.now();
@@ -563,8 +520,10 @@ export default function CorridorFogGlarePage() {
     if (!cameraActive) return;
     const rawCanvas = rawCanvasRef.current;
     const enhancedCanvas = enhancedCanvasRef.current;
+    const detectionOverlayCanvas = detectionOverlayCanvasRef.current;
     const rawContext = rawCanvas?.getContext("2d");
     const enhancedContext = enhancedCanvas?.getContext("2d");
+    const detectionOverlayContext = detectionOverlayCanvas?.getContext("2d");
     const detectionCanvas = document.createElement("canvas");
     detectionCanvas.width = DETECTION_WIDTH;
     detectionCanvas.height = DETECTION_HEIGHT;
@@ -582,6 +541,7 @@ export default function CorridorFogGlarePage() {
     if (
       !rawContext ||
       !enhancedContext ||
+      !detectionOverlayContext ||
       !detectionContext ||
       !edgeContext ||
       !demoContext
@@ -591,6 +551,7 @@ export default function CorridorFogGlarePage() {
     }
     const sourceContext = rawContext;
     const outputContext = enhancedContext;
+    const overlayContext = detectionOverlayContext;
     const detectorContext = detectionContext;
     const contourContext = edgeContext;
     const sceneContext = demoContext;
@@ -634,10 +595,19 @@ export default function CorridorFogGlarePage() {
         enhancedCanvas.width = renderWidth;
         enhancedCanvas.height = renderHeight;
       }
+      if (
+        detectionOverlayCanvas &&
+        (detectionOverlayCanvas.width !== renderWidth ||
+          detectionOverlayCanvas.height !== renderHeight)
+      ) {
+        detectionOverlayCanvas.width = renderWidth;
+        detectionOverlayCanvas.height = renderHeight;
+      }
       const scaleX = renderWidth / FRAME_WIDTH;
       const scaleY = renderHeight / FRAME_HEIGHT;
       sourceContext.setTransform(1, 0, 0, 1, 0, 0);
       outputContext.setTransform(1, 0, 0, 1, 0, 0);
+      overlayContext.setTransform(1, 0, 0, 1, 0, 0);
       sourceContext.imageSmoothingEnabled = true;
       sourceContext.imageSmoothingQuality = "high";
       outputContext.imageSmoothingEnabled = true;
@@ -693,10 +663,6 @@ export default function CorridorFogGlarePage() {
         recalibrateBaselineRef.current = false;
         detection.regions = [];
         lockedRegionRef.current = null;
-        candidateRegionRef.current = null;
-        candidateSinceRef.current = null;
-        missingSinceRef.current = null;
-        boxTransitionRef.current = null;
       }
       drawEdgeContours(
         outputContext,
@@ -705,7 +671,7 @@ export default function CorridorFogGlarePage() {
         edgeImage,
         detection.edgeMask,
       );
-      let lockLabel = "LOCKED • VERIFIED";
+      const lockLabel = "LOCKED • VERIFIED";
       let target: DetectionRegion | undefined;
       if (feedMode === "demo") {
         target = {
@@ -719,69 +685,17 @@ export default function CorridorFogGlarePage() {
         target = detection.regions[0];
       }
 
-      const lockedRegion = lockedRegionRef.current;
       if (target) {
-        missingSinceRef.current = null;
-        if (lockedRegion && regionsMatch(target, lockedRegion)) {
-          candidateRegionRef.current = null;
-          candidateSinceRef.current = null;
-        } else {
-          const candidate = candidateRegionRef.current;
-          if (!candidate || !regionsMatch(target, candidate)) {
-            candidateRegionRef.current = target;
-            candidateSinceRef.current = time;
-          } else if (
-            candidateSinceRef.current !== null &&
-            time - candidateSinceRef.current >= BOX_CONFIRMATION_MS
-          ) {
-            const confirmedRegion = candidateRegionRef.current;
-            if (confirmedRegion) {
-              boxTransitionRef.current = {
-                from: lockedRegionRef.current,
-                to: confirmedRegion,
-                startedAt: time,
-              };
-              lockedRegionRef.current = confirmedRegion;
-              candidateRegionRef.current = null;
-              candidateSinceRef.current = null;
-            }
-          }
-        }
+        lockedRegionRef.current = lockedRegionRef.current
+          ? smoothRegion(lockedRegionRef.current, target)
+          : target;
       } else {
-        candidateRegionRef.current = null;
-        candidateSinceRef.current = null;
-        if (lockedRegionRef.current) {
-          missingSinceRef.current ??= time;
-          if (time - missingSinceRef.current >= BOX_CONFIRMATION_MS) {
-            lockedRegionRef.current = null;
-            missingSinceRef.current = null;
-            boxTransitionRef.current = null;
-          }
-        } else {
-          missingSinceRef.current = null;
-        }
+        lockedRegionRef.current = null;
       }
 
-      let displayedRegion = lockedRegionRef.current;
-      const transition = boxTransitionRef.current;
-      if (transition?.from) {
-        const progress = (time - transition.startedAt) / BOX_TRANSITION_MS;
-        if (progress >= 1) {
-          boxTransitionRef.current = null;
-        } else {
-          displayedRegion = interpolateRegion(
-            transition.from,
-            transition.to,
-            Math.max(0, progress),
-          );
-        }
-      } else if (
-        transition &&
-        time - transition.startedAt >= BOX_TRANSITION_MS
-      ) {
-        boxTransitionRef.current = null;
-      }
-      drawObjectBoundingBox(outputContext, displayedRegion, lockLabel);
+      overlayContext.clearRect(0, 0, renderWidth, renderHeight);
+      overlayContext.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+      drawObjectBoundingBox(overlayContext, lockedRegionRef.current, lockLabel);
       if (time - lastTelemetryUpdate > 500) {
         setRawContrast(detection.contrastSpan);
         lastTelemetryUpdate = time;
@@ -818,16 +732,15 @@ export default function CorridorFogGlarePage() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
-        video: true,
+        video: {
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
       });
       streamRef.current = stream;
       backgroundBaselineRef.current = null;
       recalibrateBaselineRef.current = false;
       lockedRegionRef.current = null;
-      candidateRegionRef.current = null;
-      candidateSinceRef.current = null;
-      missingSinceRef.current = null;
-      boxTransitionRef.current = null;
       setFeedMode("webcam");
     } catch (error) {
       const message =
@@ -845,10 +758,6 @@ export default function CorridorFogGlarePage() {
     if (videoRef.current) videoRef.current.srcObject = null;
     backgroundBaselineRef.current = null;
     lockedRegionRef.current = null;
-    candidateRegionRef.current = null;
-    candidateSinceRef.current = null;
-    missingSinceRef.current = null;
-    boxTransitionRef.current = null;
     setFeedMode("offline");
   }
 
@@ -858,10 +767,6 @@ export default function CorridorFogGlarePage() {
     if (videoRef.current) videoRef.current.srcObject = null;
     backgroundBaselineRef.current = null;
     lockedRegionRef.current = null;
-    candidateRegionRef.current = null;
-    candidateSinceRef.current = null;
-    missingSinceRef.current = null;
-    boxTransitionRef.current = null;
     setFogPercent(86);
     setCameraError(null);
     setFeedMode("demo");
@@ -983,6 +888,13 @@ export default function CorridorFogGlarePage() {
               aria-label="Dehazed webcam feed with neon Sobel edge contours and detected object"
               className="absolute inset-0 h-full w-full object-cover"
               style={{ clipPath: `inset(0 0 0 ${splitPercent}%)` }}
+            />
+            <canvas
+              ref={detectionOverlayCanvasRef}
+              width={1280}
+              height={720}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 h-full w-full object-cover"
             />
             <video ref={videoRef} className="hidden" muted playsInline />
             {!cameraActive && (

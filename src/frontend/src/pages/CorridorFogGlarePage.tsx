@@ -19,8 +19,9 @@ const MIN_OBJECT_LUMINANCE = 25;
 const MAX_OBJECT_LUMINANCE = 205;
 const MAX_NEIGHBOR_LUMINANCE = 205;
 const MIN_BACKGROUND_DIFFERENCE = 45;
+const MIN_LOCAL_MOTION = 12;
 const SOBEL_EDGE_THRESHOLD = 140;
-const MIN_FOREGROUND_AREA = 0.06;
+const MIN_FOREGROUND_AREA = 0.015;
 const ALERT_COOLDOWN_MS = 30_000;
 
 type FeedMode = "offline" | "webcam" | "demo";
@@ -31,6 +32,11 @@ type DetectionRegion = {
   maxX: number;
   maxY: number;
   score: number;
+};
+
+type FrameSnapshot = {
+  luminance: Uint8Array;
+  averageLuminance: number;
 };
 
 function smoothRegion(
@@ -64,7 +70,8 @@ function getEnhancementFilter(strength: number) {
 
 function findForegroundRegions(
   context: CanvasRenderingContext2D,
-  backgroundBaseline: Uint8Array | null,
+  backgroundBaseline: FrameSnapshot | null,
+  previousFrame: FrameSnapshot | null,
 ) {
   const { data } = context.getImageData(
     0,
@@ -74,27 +81,62 @@ function findForegroundRegions(
   );
   const pixelCount = DETECTION_WIDTH * DETECTION_HEIGHT;
   const luminance = new Uint8Array(pixelCount);
+  const warmColorMask = new Uint8Array(pixelCount);
   const foregroundMask = new Uint8Array(pixelCount);
+  const motionStrengths = new Float32Array(pixelCount);
   const edgeMask = new Uint8Array(pixelCount);
-  const edgeStrengths = new Float32Array(pixelCount);
   let minimumLuminance = 255;
   let maximumLuminance = 0;
+  let luminanceSum = 0;
   for (let pixel = 0; pixel < pixelCount; pixel += 1) {
     const index = pixel * 4;
+    const red = data[index];
+    const green = data[index + 1];
+    const blue = data[index + 2];
     const value = Math.round(
-      data[index] * 0.299 + data[index + 1] * 0.587 + data[index + 2] * 0.114,
+      red * 0.299 + green * 0.587 + blue * 0.114,
     );
     luminance[pixel] = value;
-    if (
-      backgroundBaseline &&
-      value <= MAX_OBJECT_LUMINANCE &&
-      Math.abs(value - backgroundBaseline[pixel]) >= MIN_BACKGROUND_DIFFERENCE
-    ) {
-      foregroundMask[pixel] = 1;
-    }
+    luminanceSum += value;
+    warmColorMask[pixel] =
+      red > 95 &&
+      green > 40 &&
+      blue > 20 &&
+      red > green &&
+      red > blue &&
+      value < MAX_OBJECT_LUMINANCE
+        ? 1
+        : 0;
     if (value <= MAX_NEIGHBOR_LUMINANCE) {
       minimumLuminance = Math.min(minimumLuminance, value);
       maximumLuminance = Math.max(maximumLuminance, value);
+    }
+  }
+
+  const averageLuminance = luminanceSum / pixelCount;
+  const frame: FrameSnapshot = { luminance, averageLuminance };
+  for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+    const normalizedLuminance = luminance[pixel] - averageLuminance;
+    const backgroundDifference = backgroundBaseline
+      ? Math.abs(
+          normalizedLuminance -
+            (backgroundBaseline.luminance[pixel] -
+              backgroundBaseline.averageLuminance),
+        )
+      : 0;
+    const localMotion = previousFrame
+      ? Math.abs(
+          normalizedLuminance -
+            (previousFrame.luminance[pixel] - previousFrame.averageLuminance),
+        )
+      : backgroundDifference;
+    if (
+      warmColorMask[pixel] === 1 &&
+      (backgroundDifference >= MIN_BACKGROUND_DIFFERENCE ||
+        localMotion >= MIN_LOCAL_MOTION)
+    ) {
+      foregroundMask[pixel] = 1;
+      motionStrengths[pixel] = localMotion;
     }
   }
 
@@ -144,7 +186,6 @@ function findForegroundRegions(
       const magnitude = Math.hypot(gx, gy);
       if (magnitude >= SOBEL_EDGE_THRESHOLD) {
         edgeMask[pixel] = 1;
-        edgeStrengths[pixel] = magnitude;
       }
     }
   }
@@ -157,7 +198,7 @@ function findForegroundRegions(
     for (let column = 0; column < columns; column += 1) {
       let foregroundCount = 0;
       let edgeCount = 0;
-      let edgeStrength = 0;
+      let motionStrength = 0;
       for (
         let y = row * CELL_SIZE;
         y < Math.min(DETECTION_HEIGHT, (row + 1) * CELL_SIZE);
@@ -172,14 +213,14 @@ function findForegroundRegions(
           if (foregroundMask[pixel] === 1) foregroundCount += 1;
           if (edgeMask[pixel] === 1 && foregroundMask[pixel] === 1) {
             edgeCount += 1;
-            edgeStrength += edgeStrengths[pixel];
+            motionStrength += motionStrengths[pixel];
           }
         }
       }
       const cell = row * columns + column;
       if (foregroundCount >= 2 && edgeCount >= 1) {
         activeCells[cell] = 1;
-        cellScores[cell] = edgeStrength / edgeCount;
+        cellScores[cell] = motionStrength;
       }
     }
   }
@@ -191,7 +232,6 @@ function findForegroundRegions(
     const queue = [cell];
     visited[cell] = 1;
     let score = 0;
-    let cellCount = 0;
     const componentCells: number[] = [];
     while (queue.length > 0) {
       const current = queue.pop();
@@ -200,7 +240,6 @@ function findForegroundRegions(
       const column = current % columns;
       const row = Math.floor(current / columns);
       score += cellScores[current];
-      cellCount += 1;
       for (let dy = -1; dy <= 1; dy += 1) {
         for (let dx = -1; dx <= 1; dx += 1) {
           const nextColumn = column + dx;
@@ -255,7 +294,7 @@ function findForegroundRegions(
       minY: (minY * FRAME_HEIGHT) / DETECTION_HEIGHT,
       maxX: ((maxX + 1) * FRAME_WIDTH) / DETECTION_WIDTH,
       maxY: ((maxY + 1) * FRAME_HEIGHT) / DETECTION_HEIGHT,
-      score: score / cellCount,
+      score,
     });
   }
 
@@ -263,6 +302,7 @@ function findForegroundRegions(
   const centerY = FRAME_HEIGHT / 2;
   const frameDiagonal = Math.hypot(centerX, centerY);
   regions.sort((a, b) => {
+    if (a.score !== b.score) return b.score - a.score;
     const lockScore = (region: DetectionRegion) => {
       const width = region.maxX - region.minX;
       const height = region.maxY - region.minY;
@@ -277,7 +317,7 @@ function findForegroundRegions(
     return lockScore(b) - lockScore(a);
   });
   return {
-    luminance,
+    frame,
     edgeMask,
     regions: regions.slice(0, 1),
     contrastSpan:
@@ -465,12 +505,15 @@ export default function CorridorFogGlarePage() {
   const [rawContrast, setRawContrast] = useState(0);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const feedContainerRef = useRef<HTMLDivElement>(null);
+  const canvasSizeRef = useRef({ width: 1280, height: 720 });
   const rawCanvasRef = useRef<HTMLCanvasElement>(null);
   const enhancedCanvasRef = useRef<HTMLCanvasElement>(null);
   const detectionOverlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef<number | null>(null);
   const lastAlertAtRef = useRef(0);
-  const backgroundBaselineRef = useRef<Uint8Array | null>(null);
+  const backgroundBaselineRef = useRef<FrameSnapshot | null>(null);
+  const previousFrameRef = useRef<FrameSnapshot | null>(null);
   const recalibrateBaselineRef = useRef(false);
   const lockedRegionRef = useRef<DetectionRegion | null>(null);
 
@@ -518,6 +561,7 @@ export default function CorridorFogGlarePage() {
 
   useEffect(() => {
     if (!cameraActive) return;
+    const feedContainer = feedContainerRef.current;
     const rawCanvas = rawCanvasRef.current;
     const enhancedCanvas = enhancedCanvasRef.current;
     const detectionOverlayCanvas = detectionOverlayCanvasRef.current;
@@ -539,6 +583,7 @@ export default function CorridorFogGlarePage() {
     });
     const edgeContext = edgeCanvas.getContext("2d");
     if (
+      !feedContainer ||
       !rawContext ||
       !enhancedContext ||
       !detectionOverlayContext ||
@@ -559,6 +604,36 @@ export default function CorridorFogGlarePage() {
       DETECTION_WIDTH,
       DETECTION_HEIGHT,
     );
+    const resizeCanvases = () => {
+      const bounds = feedContainer.getBoundingClientRect();
+      const style = window.getComputedStyle(feedContainer);
+      const displayWidth =
+        bounds.width -
+        Number.parseFloat(style.borderLeftWidth) -
+        Number.parseFloat(style.borderRightWidth);
+      const displayHeight =
+        bounds.height -
+        Number.parseFloat(style.borderTopWidth) -
+        Number.parseFloat(style.borderBottomWidth);
+      const pixelRatio = window.devicePixelRatio || 1;
+      const width = Math.max(1, Math.round(displayWidth * pixelRatio));
+      const height = Math.max(1, Math.round(displayHeight * pixelRatio));
+      canvasSizeRef.current = { width, height };
+      for (const canvas of [
+        rawCanvas,
+        enhancedCanvas,
+        detectionOverlayCanvas,
+      ]) {
+        if (canvas && (canvas.width !== width || canvas.height !== height)) {
+          canvas.width = width;
+          canvas.height = height;
+        }
+      }
+    };
+    const resizeObserver = new ResizeObserver(resizeCanvases);
+    resizeObserver.observe(feedContainer);
+    window.addEventListener("resize", resizeCanvases);
+    resizeCanvases();
     let active = true;
     let lastTelemetryUpdate = 0;
     function renderFrame(time: number) {
@@ -574,35 +649,8 @@ export default function CorridorFogGlarePage() {
         return;
       }
 
-      const renderWidth =
-        feedMode === "webcam" && video ? video.videoWidth || 1280 : FRAME_WIDTH;
-      const renderHeight =
-        feedMode === "webcam" && video
-          ? video.videoHeight || 720
-          : FRAME_HEIGHT;
-      if (
-        rawCanvas &&
-        (rawCanvas.width !== renderWidth || rawCanvas.height !== renderHeight)
-      ) {
-        rawCanvas.width = renderWidth;
-        rawCanvas.height = renderHeight;
-      }
-      if (
-        enhancedCanvas &&
-        (enhancedCanvas.width !== renderWidth ||
-          enhancedCanvas.height !== renderHeight)
-      ) {
-        enhancedCanvas.width = renderWidth;
-        enhancedCanvas.height = renderHeight;
-      }
-      if (
-        detectionOverlayCanvas &&
-        (detectionOverlayCanvas.width !== renderWidth ||
-          detectionOverlayCanvas.height !== renderHeight)
-      ) {
-        detectionOverlayCanvas.width = renderWidth;
-        detectionOverlayCanvas.height = renderHeight;
-      }
+      const { width: renderWidth, height: renderHeight } =
+        canvasSizeRef.current;
       const scaleX = renderWidth / FRAME_WIDTH;
       const scaleY = renderHeight / FRAME_HEIGHT;
       sourceContext.setTransform(1, 0, 0, 1, 0, 0);
@@ -612,6 +660,7 @@ export default function CorridorFogGlarePage() {
       sourceContext.imageSmoothingQuality = "high";
       outputContext.imageSmoothingEnabled = true;
       outputContext.imageSmoothingQuality = "high";
+      overlayContext.imageSmoothingEnabled = true;
 
       if (feedMode === "demo") {
         sceneContext.clearRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
@@ -657,13 +706,15 @@ export default function CorridorFogGlarePage() {
       const detection = findForegroundRegions(
         detectorContext,
         feedMode === "demo" ? null : backgroundBaselineRef.current,
+        previousFrameRef.current,
       );
       if (recaptureBackground) {
-        backgroundBaselineRef.current = detection.luminance;
+        backgroundBaselineRef.current = detection.frame;
         recalibrateBaselineRef.current = false;
         detection.regions = [];
         lockedRegionRef.current = null;
       }
+      previousFrameRef.current = detection.frame;
       drawEdgeContours(
         outputContext,
         contourContext,
@@ -706,6 +757,8 @@ export default function CorridorFogGlarePage() {
     frameRef.current = requestAnimationFrame(renderFrame);
     return () => {
       active = false;
+      resizeObserver.disconnect();
+      window.removeEventListener("resize", resizeCanvases);
       if (frameRef.current !== null) {
         cancelAnimationFrame(frameRef.current);
         frameRef.current = null;
@@ -739,6 +792,7 @@ export default function CorridorFogGlarePage() {
       });
       streamRef.current = stream;
       backgroundBaselineRef.current = null;
+      previousFrameRef.current = null;
       recalibrateBaselineRef.current = false;
       lockedRegionRef.current = null;
       setFeedMode("webcam");
@@ -757,6 +811,7 @@ export default function CorridorFogGlarePage() {
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
     backgroundBaselineRef.current = null;
+    previousFrameRef.current = null;
     lockedRegionRef.current = null;
     setFeedMode("offline");
   }
@@ -766,6 +821,7 @@ export default function CorridorFogGlarePage() {
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
     backgroundBaselineRef.current = null;
+    previousFrameRef.current = null;
     lockedRegionRef.current = null;
     setFogPercent(86);
     setCameraError(null);
@@ -872,7 +928,10 @@ export default function CorridorFogGlarePage() {
         </div>
 
         <div className="p-3">
-          <div className="relative aspect-video overflow-hidden rounded-lg border border-white/10 bg-[#11181D]">
+          <div
+            ref={feedContainerRef}
+            className="relative aspect-video overflow-hidden rounded-lg border border-white/10 bg-[#11181D]"
+          >
             <canvas
               ref={rawCanvasRef}
               width={1280}

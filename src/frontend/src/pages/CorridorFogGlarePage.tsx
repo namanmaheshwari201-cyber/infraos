@@ -16,12 +16,15 @@ const DETECTION_WIDTH = 160;
 const DETECTION_HEIGHT = 90;
 const CELL_SIZE = 4;
 const MIN_OBJECT_LUMINANCE = 25;
-const MAX_OBJECT_LUMINANCE = 175;
-const MAX_NEIGHBOR_LUMINANCE = 195;
+const MAX_OBJECT_LUMINANCE = 190;
+const MAX_NEIGHBOR_LUMINANCE = 190;
+const MIN_BACKGROUND_DIFFERENCE = 45;
 const SOBEL_EDGE_THRESHOLD = 140;
-const MIN_FOREGROUND_AREA = 0.08;
-const BOX_SMOOTHING_ALPHA = 0.18;
-const BOX_HOLD_FRAMES = 8;
+const MIN_FOREGROUND_AREA = 0.06;
+const BOX_CONFIRMATION_MS = 1000;
+const BOX_TRANSITION_MS = 300;
+const BOX_POSITION_TOLERANCE = 8;
+const BOX_SIZE_TOLERANCE = 0.15;
 const ALERT_COOLDOWN_MS = 30_000;
 
 type FeedMode = "offline" | "webcam" | "demo";
@@ -62,6 +65,7 @@ function findForegroundRegions(
   );
   const pixelCount = DETECTION_WIDTH * DETECTION_HEIGHT;
   const luminance = new Uint8Array(pixelCount);
+  const foregroundMask = new Uint8Array(pixelCount);
   const edgeMask = new Uint8Array(pixelCount);
   const edgeStrengths = new Float32Array(pixelCount);
   let minimumLuminance = 255;
@@ -72,6 +76,13 @@ function findForegroundRegions(
       data[index] * 0.299 + data[index + 1] * 0.587 + data[index + 2] * 0.114,
     );
     luminance[pixel] = value;
+    if (
+      backgroundBaseline &&
+      value <= MAX_OBJECT_LUMINANCE &&
+      Math.abs(value - backgroundBaseline[pixel]) >= MIN_BACKGROUND_DIFFERENCE
+    ) {
+      foregroundMask[pixel] = 1;
+    }
     if (value <= MAX_NEIGHBOR_LUMINANCE) {
       minimumLuminance = Math.min(minimumLuminance, value);
       maximumLuminance = Math.max(maximumLuminance, value);
@@ -82,10 +93,7 @@ function findForegroundRegions(
     for (let x = 1; x < DETECTION_WIDTH - 1; x += 1) {
       const pixel = y * DETECTION_WIDTH + x;
       const center = luminance[pixel];
-      if (
-        center < MIN_OBJECT_LUMINANCE ||
-        center > MAX_OBJECT_LUMINANCE
-      ) {
+      if (center < MIN_OBJECT_LUMINANCE || center > MAX_OBJECT_LUMINANCE) {
         continue;
       }
 
@@ -138,23 +146,29 @@ function findForegroundRegions(
   const cellScores = new Float32Array(columns * rows);
   for (let row = 0; row < rows; row += 1) {
     for (let column = 0; column < columns; column += 1) {
+      let foregroundCount = 0;
       let edgeCount = 0;
       let edgeStrength = 0;
-      for (let y = row * CELL_SIZE; y < Math.min(DETECTION_HEIGHT, (row + 1) * CELL_SIZE); y += 1) {
-        for (let x = column * CELL_SIZE; x < Math.min(DETECTION_WIDTH, (column + 1) * CELL_SIZE); x += 1) {
+      for (
+        let y = row * CELL_SIZE;
+        y < Math.min(DETECTION_HEIGHT, (row + 1) * CELL_SIZE);
+        y += 1
+      ) {
+        for (
+          let x = column * CELL_SIZE;
+          x < Math.min(DETECTION_WIDTH, (column + 1) * CELL_SIZE);
+          x += 1
+        ) {
           const pixel = y * DETECTION_WIDTH + x;
-          if (
-            edgeMask[pixel] === 1 &&
-            backgroundBaseline &&
-            Math.abs(luminance[pixel] - backgroundBaseline[pixel]) >= 18
-          ) {
+          if (foregroundMask[pixel] === 1) foregroundCount += 1;
+          if (edgeMask[pixel] === 1 && foregroundMask[pixel] === 1) {
             edgeCount += 1;
             edgeStrength += edgeStrengths[pixel];
           }
         }
       }
       const cell = row * columns + column;
-      if (edgeCount >= 2) {
+      if (foregroundCount >= 2 && edgeCount >= 1) {
         activeCells[cell] = 1;
         cellScores[cell] = edgeStrength / edgeCount;
       }
@@ -167,21 +181,15 @@ function findForegroundRegions(
     if (visited[cell] || activeCells[cell] === 0) continue;
     const queue = [cell];
     visited[cell] = 1;
-    let minColumn = cell % columns;
-    let maxColumn = minColumn;
-    let minRow = Math.floor(cell / columns);
-    let maxRow = minRow;
     let score = 0;
     let cellCount = 0;
+    const componentCells: number[] = [];
     while (queue.length > 0) {
       const current = queue.pop();
       if (current === undefined) break;
+      componentCells.push(current);
       const column = current % columns;
       const row = Math.floor(current / columns);
-      minColumn = Math.min(minColumn, column);
-      maxColumn = Math.max(maxColumn, column);
-      minRow = Math.min(minRow, row);
-      maxRow = Math.max(maxRow, row);
       score += cellScores[current];
       cellCount += 1;
       for (let dy = -1; dy <= 1; dy += 1) {
@@ -204,12 +212,40 @@ function findForegroundRegions(
         }
       }
     }
-    if (cellCount / activeCells.length < MIN_FOREGROUND_AREA) continue;
+    const foregroundX: number[] = [];
+    const foregroundY: number[] = [];
+    for (const componentCell of componentCells) {
+      const column = componentCell % columns;
+      const row = Math.floor(componentCell / columns);
+      for (
+        let y = row * CELL_SIZE;
+        y < Math.min(DETECTION_HEIGHT, (row + 1) * CELL_SIZE);
+        y += 1
+      ) {
+        for (
+          let x = column * CELL_SIZE;
+          x < Math.min(DETECTION_WIDTH, (column + 1) * CELL_SIZE);
+          x += 1
+        ) {
+          if (foregroundMask[y * DETECTION_WIDTH + x] === 1) {
+            foregroundX.push(x);
+            foregroundY.push(y);
+          }
+        }
+      }
+    }
+    if (foregroundX.length / pixelCount < MIN_FOREGROUND_AREA) continue;
+    foregroundX.sort((a, b) => a - b);
+    foregroundY.sort((a, b) => a - b);
+    const minX = foregroundX[Math.floor((foregroundX.length - 1) * 0.15)];
+    const minY = foregroundY[Math.floor((foregroundY.length - 1) * 0.15)];
+    const maxX = foregroundX[Math.floor((foregroundX.length - 1) * 0.85)];
+    const maxY = foregroundY[Math.floor((foregroundY.length - 1) * 0.85)];
     regions.push({
-      minX: (minColumn * CELL_SIZE * FRAME_WIDTH) / DETECTION_WIDTH,
-      minY: (minRow * CELL_SIZE * FRAME_HEIGHT) / DETECTION_HEIGHT,
-      maxX: (Math.min(DETECTION_WIDTH, (maxColumn + 1) * CELL_SIZE) * FRAME_WIDTH) / DETECTION_WIDTH,
-      maxY: (Math.min(DETECTION_HEIGHT, (maxRow + 1) * CELL_SIZE) * FRAME_HEIGHT) / DETECTION_HEIGHT,
+      minX: (minX * FRAME_WIDTH) / DETECTION_WIDTH,
+      minY: (minY * FRAME_HEIGHT) / DETECTION_HEIGHT,
+      maxX: ((maxX + 1) * FRAME_WIDTH) / DETECTION_WIDTH,
+      maxY: ((maxY + 1) * FRAME_HEIGHT) / DETECTION_HEIGHT,
       score: score / cellCount,
     });
   }
@@ -252,21 +288,40 @@ function drawObjectBoundingBox(
   context.fillStyle = "#39ff14";
   context.lineWidth = 2;
   context.shadowColor = "#39ff14";
-  context.shadowBlur = 10;
-  context.font = "bold 11px monospace";
+  context.shadowBlur = 4;
+  context.font = "bold 10px monospace";
   if (region) {
     const width = region.maxX - region.minX;
     const height = region.maxY - region.minY;
-    context.strokeRect(region.minX, region.minY, width, height);
+    const cornerLength = Math.max(8, Math.min(20, width * 0.22, height * 0.22));
+    context.beginPath();
+    context.moveTo(region.minX, region.minY + cornerLength);
+    context.lineTo(region.minX, region.minY);
+    context.lineTo(region.minX + cornerLength, region.minY);
+    context.moveTo(region.maxX - cornerLength, region.minY);
+    context.lineTo(region.maxX, region.minY);
+    context.lineTo(region.maxX, region.minY + cornerLength);
+    context.moveTo(region.maxX, region.maxY - cornerLength);
+    context.lineTo(region.maxX, region.maxY);
+    context.lineTo(region.maxX - cornerLength, region.maxY);
+    context.moveTo(region.minX + cornerLength, region.maxY);
+    context.lineTo(region.minX, region.maxY);
+    context.lineTo(region.minX, region.maxY - cornerLength);
+    context.stroke();
     context.shadowBlur = 0;
-    const labelY = Math.max(13, region.minY - 5);
-    const labelX = Math.min(
-      region.minX,
-      FRAME_WIDTH - context.measureText(label).width - 8,
+    const badgeWidth = context.measureText(label).width + 10;
+    const badgeX = Math.max(
+      4,
+      Math.min(region.minX, FRAME_WIDTH - badgeWidth - 4),
     );
-    context.fillRect(labelX, labelY - 13, context.measureText(label).width + 8, 16);
-    context.fillStyle = "#061306";
-    context.fillText(label, labelX + 4, labelY - 1);
+    const badgeY = Math.max(4, region.minY - 20);
+    context.fillStyle = "rgba(4, 18, 19, 0.78)";
+    context.fillRect(badgeX, badgeY, badgeWidth, 16);
+    context.strokeStyle = "rgba(57, 255, 20, 0.55)";
+    context.lineWidth = 1;
+    context.strokeRect(badgeX, badgeY, badgeWidth, 16);
+    context.fillStyle = "#baffae";
+    context.fillText(label, badgeX + 5, badgeY + 11);
   } else {
     context.shadowBlur = 0;
     context.fillStyle = "rgba(4, 18, 19, 0.78)";
@@ -363,20 +418,43 @@ function drawHighwayScene(context: CanvasRenderingContext2D) {
   context.fill();
 }
 
-function smoothRegion(
-  previous: DetectionRegion | null,
+function regionsMatch(first: DetectionRegion, second: DetectionRegion) {
+  const firstWidth = first.maxX - first.minX;
+  const firstHeight = first.maxY - first.minY;
+  const secondWidth = second.maxX - second.minX;
+  const secondHeight = second.maxY - second.minY;
+  const firstCenterX = (first.minX + first.maxX) / 2;
+  const firstCenterY = (first.minY + first.maxY) / 2;
+  const secondCenterX = (second.minX + second.maxX) / 2;
+  const secondCenterY = (second.minY + second.maxY) / 2;
+  return (
+    Math.abs(firstCenterX - secondCenterX) <= BOX_POSITION_TOLERANCE &&
+    Math.abs(firstCenterY - secondCenterY) <= BOX_POSITION_TOLERANCE &&
+    Math.abs(firstWidth - secondWidth) <=
+      Math.max(BOX_POSITION_TOLERANCE, firstWidth * BOX_SIZE_TOLERANCE) &&
+    Math.abs(firstHeight - secondHeight) <=
+      Math.max(BOX_POSITION_TOLERANCE, firstHeight * BOX_SIZE_TOLERANCE)
+  );
+}
+
+function interpolateRegion(
+  previous: DetectionRegion,
   target: DetectionRegion,
+  progress: number,
 ): DetectionRegion {
-  if (!previous) return target;
+  const easedProgress = progress * progress * (3 - 2 * progress);
   const previousWidth = previous.maxX - previous.minX;
   const previousHeight = previous.maxY - previous.minY;
   const targetWidth = target.maxX - target.minX;
   const targetHeight = target.maxY - target.minY;
-  const alpha = BOX_SMOOTHING_ALPHA;
-  const minX = previous.minX * (1 - alpha) + target.minX * alpha;
-  const minY = previous.minY * (1 - alpha) + target.minY * alpha;
-  const width = previousWidth * (1 - alpha) + targetWidth * alpha;
-  const height = previousHeight * (1 - alpha) + targetHeight * alpha;
+  const minX =
+    previous.minX * (1 - easedProgress) + target.minX * easedProgress;
+  const minY =
+    previous.minY * (1 - easedProgress) + target.minY * easedProgress;
+  const width =
+    previousWidth * (1 - easedProgress) + targetWidth * easedProgress;
+  const height =
+    previousHeight * (1 - easedProgress) + targetHeight * easedProgress;
   return {
     minX,
     minY,
@@ -429,8 +507,15 @@ export default function CorridorFogGlarePage() {
   const lastAlertAtRef = useRef(0);
   const backgroundBaselineRef = useRef<Uint8Array | null>(null);
   const recalibrateBaselineRef = useRef(false);
-  const smoothedRegionRef = useRef<DetectionRegion | null>(null);
-  const missingRegionFramesRef = useRef(0);
+  const lockedRegionRef = useRef<DetectionRegion | null>(null);
+  const candidateRegionRef = useRef<DetectionRegion | null>(null);
+  const candidateSinceRef = useRef<number | null>(null);
+  const missingSinceRef = useRef<number | null>(null);
+  const boxTransitionRef = useRef<{
+    from: DetectionRegion | null;
+    to: DetectionRegion;
+    startedAt: number;
+  } | null>(null);
 
   const pushVisibilityAlert = useCallback(() => {
     const now = Date.now();
@@ -466,7 +551,9 @@ export default function CorridorFogGlarePage() {
     video.srcObject = streamRef.current;
     void video.play().catch((error: unknown) => {
       const message =
-        error instanceof Error ? error.message : "The webcam feed could not start.";
+        error instanceof Error
+          ? error.message
+          : "The webcam feed could not start.";
       setCameraError(message);
       toast.error("Webcam preview could not start.", { description: message });
     });
@@ -574,8 +661,11 @@ export default function CorridorFogGlarePage() {
         backgroundBaselineRef.current = detection.luminance;
         recalibrateBaselineRef.current = false;
         detection.regions = [];
-        smoothedRegionRef.current = null;
-        missingRegionFramesRef.current = 0;
+        lockedRegionRef.current = null;
+        candidateRegionRef.current = null;
+        candidateSinceRef.current = null;
+        missingSinceRef.current = null;
+        boxTransitionRef.current = null;
       }
       drawEdgeContours(
         outputContext,
@@ -584,34 +674,83 @@ export default function CorridorFogGlarePage() {
         edgeImage,
         detection.edgeMask,
       );
-      let lockedRegion: DetectionRegion | null = null;
-      let lockLabel = "VEHICLE / OBJECT CONTOUR • 94%";
+      let lockLabel = "LOCKED • VERIFIED";
+      let target: DetectionRegion | undefined;
       if (feedMode === "demo") {
-        lockedRegion = {
+        target = {
           minX: 386,
           minY: 126,
           maxX: 516,
           maxY: 236,
           score: 1,
         };
-        lockLabel = "STALLED VEHICLE • 142m AHEAD • VMS ALERT SENT";
       } else {
-        const target = detection.regions[0];
-        if (target) {
-          smoothedRegionRef.current = smoothRegion(
-            smoothedRegionRef.current,
-            target,
-          );
-          missingRegionFramesRef.current = 0;
+        target = detection.regions[0];
+      }
+
+      const lockedRegion = lockedRegionRef.current;
+      if (target) {
+        missingSinceRef.current = null;
+        if (lockedRegion && regionsMatch(target, lockedRegion)) {
+          candidateRegionRef.current = null;
+          candidateSinceRef.current = null;
         } else {
-          missingRegionFramesRef.current += 1;
-          if (missingRegionFramesRef.current > BOX_HOLD_FRAMES) {
-            smoothedRegionRef.current = null;
+          const candidate = candidateRegionRef.current;
+          if (!candidate || !regionsMatch(target, candidate)) {
+            candidateRegionRef.current = target;
+            candidateSinceRef.current = time;
+          } else if (
+            candidateSinceRef.current !== null &&
+            time - candidateSinceRef.current >= BOX_CONFIRMATION_MS
+          ) {
+            const confirmedRegion = candidateRegionRef.current;
+            if (confirmedRegion) {
+              boxTransitionRef.current = {
+                from: lockedRegionRef.current,
+                to: confirmedRegion,
+                startedAt: time,
+              };
+              lockedRegionRef.current = confirmedRegion;
+              candidateRegionRef.current = null;
+              candidateSinceRef.current = null;
+            }
           }
         }
-        lockedRegion = smoothedRegionRef.current;
+      } else {
+        candidateRegionRef.current = null;
+        candidateSinceRef.current = null;
+        if (lockedRegionRef.current) {
+          missingSinceRef.current ??= time;
+          if (time - missingSinceRef.current >= BOX_CONFIRMATION_MS) {
+            lockedRegionRef.current = null;
+            missingSinceRef.current = null;
+            boxTransitionRef.current = null;
+          }
+        } else {
+          missingSinceRef.current = null;
+        }
       }
-      drawObjectBoundingBox(outputContext, lockedRegion, lockLabel);
+
+      let displayedRegion = lockedRegionRef.current;
+      const transition = boxTransitionRef.current;
+      if (transition?.from) {
+        const progress = (time - transition.startedAt) / BOX_TRANSITION_MS;
+        if (progress >= 1) {
+          boxTransitionRef.current = null;
+        } else {
+          displayedRegion = interpolateRegion(
+            transition.from,
+            transition.to,
+            Math.max(0, progress),
+          );
+        }
+      } else if (
+        transition &&
+        time - transition.startedAt >= BOX_TRANSITION_MS
+      ) {
+        boxTransitionRef.current = null;
+      }
+      drawObjectBoundingBox(outputContext, displayedRegion, lockLabel);
       if (time - lastTelemetryUpdate > 500) {
         setRawContrast(detection.contrastSpan);
         lastTelemetryUpdate = time;
@@ -640,21 +779,32 @@ export default function CorridorFogGlarePage() {
   async function startWebcam() {
     setCameraError(null);
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-      setCameraError("Webcam access requires HTTPS or localhost and a supported browser.");
+      setCameraError(
+        "Webcam access requires HTTPS or localhost and a supported browser.",
+      );
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: true,
+      });
       streamRef.current = stream;
       backgroundBaselineRef.current = null;
       recalibrateBaselineRef.current = false;
-      smoothedRegionRef.current = null;
-      missingRegionFramesRef.current = 0;
+      lockedRegionRef.current = null;
+      candidateRegionRef.current = null;
+      candidateSinceRef.current = null;
+      missingSinceRef.current = null;
+      boxTransitionRef.current = null;
       setFeedMode("webcam");
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Camera access was denied.";
+      const message =
+        error instanceof Error ? error.message : "Camera access was denied.";
       setCameraError(message);
-      toast.error("Could not start the webcam preview.", { description: message });
+      toast.error("Could not start the webcam preview.", {
+        description: message,
+      });
     }
   }
 
@@ -663,8 +813,11 @@ export default function CorridorFogGlarePage() {
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
     backgroundBaselineRef.current = null;
-    smoothedRegionRef.current = null;
-    missingRegionFramesRef.current = 0;
+    lockedRegionRef.current = null;
+    candidateRegionRef.current = null;
+    candidateSinceRef.current = null;
+    missingSinceRef.current = null;
+    boxTransitionRef.current = null;
     setFeedMode("offline");
   }
 
@@ -673,8 +826,11 @@ export default function CorridorFogGlarePage() {
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
     backgroundBaselineRef.current = null;
-    smoothedRegionRef.current = null;
-    missingRegionFramesRef.current = 0;
+    lockedRegionRef.current = null;
+    candidateRegionRef.current = null;
+    candidateSinceRef.current = null;
+    missingSinceRef.current = null;
+    boxTransitionRef.current = null;
     setFogPercent(86);
     setCameraError(null);
     setFeedMode("demo");
@@ -689,7 +845,10 @@ export default function CorridorFogGlarePage() {
   }
 
   return (
-    <div className="min-h-full space-y-5 p-5 grid-overlay" data-ocid="fog_glare.page">
+    <div
+      className="min-h-full space-y-5 p-5 grid-overlay"
+      data-ocid="fog_glare.page"
+    >
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="mb-1.5 flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.18em] text-primary">
@@ -700,8 +859,8 @@ export default function CorridorFogGlarePage() {
             Corridor Fog &amp; Glare Vision
           </h1>
           <p className="mt-1 max-w-3xl text-sm text-gray-400">
-            Browser-side image enhancement preview from your webcam. Point a phone
-            flashlight at the camera to observe actual highlight handling.
+            Browser-side image enhancement preview from your webcam. Point a
+            phone flashlight at the camera to observe actual highlight handling.
           </p>
         </div>
         <div className="flex items-center gap-2 rounded border border-emerald-400/20 bg-emerald-400/5 px-3 py-2">
@@ -712,14 +871,18 @@ export default function CorridorFogGlarePage() {
         </div>
       </header>
 
-      <section className="glass-card overflow-hidden" data-ocid="fog_glare.camera">
+      <section
+        className="glass-card overflow-hidden"
+        data-ocid="fog_glare.camera"
+      >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/40 px-4 py-3">
           <div>
             <h2 className="text-sm font-semibold text-white">
               Raw Webcam / InfraOS Edge Enhancement
             </h2>
             <p className="mt-0.5 text-[9px] text-gray-500">
-              Original video on both halves · local monochrome AI preview · video remains in this browser
+              Original video on both halves · local monochrome AI preview ·
+              video remains in this browser
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -740,7 +903,9 @@ export default function CorridorFogGlarePage() {
               }
               aria-pressed={feedMode === "demo"}
               className={`btn-secondary inline-flex min-h-10 items-center gap-2 px-3 text-xs ${
-                feedMode === "demo" ? "border-emerald-400/40 text-emerald-200" : ""
+                feedMode === "demo"
+                  ? "border-emerald-400/40 text-emerald-200"
+                  : ""
               }`}
               data-ocid="fog_glare.demo.toggle"
             >
@@ -792,7 +957,9 @@ export default function CorridorFogGlarePage() {
             {!cameraActive && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#11181D] text-center">
                 <EyeOff size={24} className="text-gray-400" />
-                <p className="text-xs font-semibold text-gray-200">Webcam preview offline</p>
+                <p className="text-xs font-semibold text-gray-200">
+                  Webcam preview offline
+                </p>
                 <p className="max-w-sm text-[9px] text-gray-400">
                   Start the camera and grant permission to process a live feed.
                 </p>
@@ -854,40 +1021,54 @@ export default function CorridorFogGlarePage() {
             </label>
             <label className="rounded border border-white/5 bg-black/20 px-3 py-2.5">
               <span className="mb-2 flex justify-between text-[9px] font-semibold uppercase tracking-wider text-gray-400">
-                AI enhancement{" "}
-                <span>{dehazeStrength}%</span>
+                AI enhancement <span>{dehazeStrength}%</span>
               </span>
               <input
                 type="range"
                 min="0"
                 max="100"
                 value={dehazeStrength}
-                onChange={(event) => setDehazeStrength(Number(event.target.value))}
+                onChange={(event) =>
+                  setDehazeStrength(Number(event.target.value))
+                }
                 className="w-full accent-emerald-400"
                 aria-label="Dehaze and glare suppression strength"
               />
             </label>
           </div>
-          {cameraError && <p role="alert" className="mt-2 text-xs text-red-300">{cameraError}</p>}
+          {cameraError && (
+            <p role="alert" className="mt-2 text-xs text-red-300">
+              {cameraError}
+            </p>
+          )}
         </div>
 
         <div className="grid gap-3 border-t border-border/40 p-3 sm:grid-cols-3">
           <div className="rounded border border-cyan-300/15 bg-cyan-400/5 p-3">
-            <p className="text-[9px] font-bold uppercase text-gray-400">Live contrast span</p>
+            <p className="text-[9px] font-bold uppercase text-gray-400">
+              Live contrast span
+            </p>
             <p className="mt-1 text-xl font-bold text-white">
               {cameraActive ? `${rawContrast}/255` : "—"}
             </p>
           </div>
           <div className="rounded border border-emerald-300/15 bg-emerald-400/5 p-3">
-            <p className="text-[9px] font-bold uppercase text-gray-400">Image processing</p>
+            <p className="text-[9px] font-bold uppercase text-gray-400">
+              Image processing
+            </p>
             <p className="mt-1 text-sm font-bold text-emerald-200">
-              {cameraActive ? "GPU canvas filters · foreground boxes" : "Camera offline"}
+              {cameraActive
+                ? "GPU canvas filters · foreground boxes"
+                : "Camera offline"}
             </p>
           </div>
           <div className="rounded border border-amber-300/15 bg-amber-400/5 p-3">
-            <p className="text-[9px] font-bold uppercase text-gray-400">Sensor note</p>
+            <p className="text-[9px] font-bold uppercase text-gray-400">
+              Sensor note
+            </p>
             <p className="mt-1 text-[10px] text-amber-100">
-              Torch glare is captured optically; preview is not certified driver assistance.
+              Torch glare is captured optically; preview is not certified driver
+              assistance.
             </p>
           </div>
         </div>
@@ -897,9 +1078,12 @@ export default function CorridorFogGlarePage() {
         <div className="flex items-start gap-3">
           <Siren size={17} className="mt-1 text-amber-200" />
           <div>
-            <h2 className="text-sm font-bold text-white">Escalate Corridor Blackspot</h2>
+            <h2 className="text-sm font-bold text-white">
+              Escalate Corridor Blackspot
+            </h2>
             <p className="mt-1 text-[10px] text-gray-400">
-              Sends a manual-review incident to Risk Hub. It does not activate roadway equipment.
+              Sends a manual-review incident to Risk Hub. It does not activate
+              roadway equipment.
             </p>
           </div>
         </div>

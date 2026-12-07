@@ -39,8 +39,12 @@ interface SafetyAlert {
   timestamp: string;
   changedArea: number;
   shiftProxy: number;
+  reason: "movement" | "removal";
   acknowledged: boolean;
 }
+
+const ALARM_COOLDOWN_MS = 1800;
+const MOVEMENT_SETTLE_MS = 800;
 
 function drawCameraFrame(
   video: HTMLVideoElement,
@@ -150,7 +154,17 @@ export default function LiveSafetyVisionPage() {
     null,
   );
   const audioContextRef = useRef<AudioContext | null>(null);
-  const triggeredRef = useRef(false);
+  const alarmGainRef = useRef<GainNode | null>(null);
+  const lastAlarmAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const previousFrameRef = useRef<ImageFeatures | null>(null);
+  const shakeArmedRef = useRef(true);
+  const movementSettledAtRef = useRef<number | null>(null);
+  const removalLatchedRef = useRef(false);
+  const pendingAlarmRef = useRef<{
+    area: number;
+    proxy: number;
+    reason: "movement" | "removal";
+  } | null>(null);
   const lastFrameTimeRef = useRef(0);
 
   const [stream, setStream] = useState<MediaStream | null>(null);
@@ -171,6 +185,7 @@ export default function LiveSafetyVisionPage() {
   const [changedArea, setChangedArea] = useState(0);
   const [shiftProxy, setShiftProxy] = useState(0);
   const [aboveThreshold, setAboveThreshold] = useState(false);
+  const [objectRemoved, setObjectRemoved] = useState(false);
   const [alerts, setAlerts] = useState<SafetyAlert[]>([]);
 
   const cameraActive = stream !== null;
@@ -226,7 +241,7 @@ export default function LiveSafetyVisionPage() {
     [],
   );
 
-  const playAlarm = useCallback(() => {
+  const playAlarm = useCallback(async () => {
     if (alarmMuted) return;
     const audioContext = audioContextRef.current;
     if (!audioContext) {
@@ -238,28 +253,32 @@ export default function LiveSafetyVisionPage() {
 
     try {
       if (audioContext.state === "suspended") {
-        void audioContext.resume().catch((error: unknown) => {
-          setAudioError(
-            error instanceof Error
-              ? error.message
-              : "The alarm audio could not resume.",
-          );
-        });
+        await audioContext.resume();
+      }
+      if (audioContext.state !== "running") {
+        throw new Error("The alarm audio context is not running.");
       }
       const oscillator = audioContext.createOscillator();
       const gain = audioContext.createGain();
       const now = audioContext.currentTime;
-      oscillator.type = "square";
-      oscillator.frequency.setValueAtTime(740, now);
+      oscillator.type = "sawtooth";
+      oscillator.frequency.setValueAtTime(880, now);
+      oscillator.frequency.setValueAtTime(1180, now + 0.24);
+      oscillator.frequency.setValueAtTime(880, now + 0.48);
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.setValueAtTime(0.16, now + 0.04);
-      gain.gain.setValueAtTime(0.0001, now + 0.2);
-      gain.gain.setValueAtTime(0.16, now + 0.27);
-      gain.gain.setValueAtTime(0.0001, now + 0.44);
+      gain.gain.linearRampToValueAtTime(0.85, now + 0.02);
+      gain.gain.setValueAtTime(0.85, now + 0.68);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.76);
       oscillator.connect(gain);
       gain.connect(audioContext.destination);
+      alarmGainRef.current = gain;
+      oscillator.onended = () => {
+        oscillator.disconnect();
+        gain.disconnect();
+        if (alarmGainRef.current === gain) alarmGainRef.current = null;
+      };
       oscillator.start(now);
-      oscillator.stop(now + 0.46);
+      oscillator.stop(now + 0.77);
     } catch (error) {
       setAudioError(
         error instanceof Error
@@ -270,7 +289,12 @@ export default function LiveSafetyVisionPage() {
   }, [alarmMuted]);
 
   const recordAlert = useCallback(
-    (area: number, proxy: number, source: "webcam" | "simulation") => {
+    (
+      area: number,
+      proxy: number,
+      source: "webcam" | "simulation",
+      reason: "movement" | "removal" = "movement",
+    ) => {
       let snapshot: string | null = null;
       try {
         snapshot =
@@ -292,6 +316,7 @@ export default function LiveSafetyVisionPage() {
         }),
         changedArea: area,
         shiftProxy: proxy,
+        reason,
         acknowledged: false,
       };
       setAlerts((current) => [alert, ...current].slice(0, 20));
@@ -306,10 +331,15 @@ export default function LiveSafetyVisionPage() {
         automatedAction: "Work Halted • Evacuation Siren Triggered",
         source,
       });
-      toast.error("Visual change threshold exceeded", {
-        description: `A ${area.toFixed(1)}% frame change was detected. Verify the scene in person.`,
-      });
-      if (source === "webcam") playAlarm();
+      toast.error(
+        reason === "removal"
+          ? "Critical: object removed / collapsed"
+          : "Critical: structural movement detected",
+        {
+          description: `A ${area.toFixed(1)}% frame change was detected. Verify the scene in person.`,
+        },
+      );
+      if (source === "webcam") void playAlarm();
     },
     [addIncident, playAlarm],
   );
@@ -368,6 +398,8 @@ export default function LiveSafetyVisionPage() {
         SAMPLE_HEIGHT,
       );
       let changedPixels = 0;
+      let frameChangedPixels = 0;
+      const previous = previousFrameRef.current;
 
       for (let y = TARGET_TOP; y < TARGET_TOP + TARGET_HEIGHT; y += 1) {
         for (let x = TARGET_LEFT; x < TARGET_LEFT + TARGET_WIDTH; x += 1) {
@@ -377,6 +409,16 @@ export default function LiveSafetyVisionPage() {
             Math.abs(current.gradientX[pixel] - reference.gradientX[pixel]),
             Math.abs(current.gradientY[pixel] - reference.gradientY[pixel]),
           );
+          if (
+            previous &&
+            Math.max(
+              Math.abs(current.luminance[pixel] - previous.luminance[pixel]),
+              Math.abs(current.gradientX[pixel] - previous.gradientX[pixel]),
+              Math.abs(current.gradientY[pixel] - previous.gradientY[pixel]),
+            ) > effectivePixelThreshold
+          ) {
+            frameChangedPixels += 1;
+          }
 
           if (difference > effectivePixelThreshold) {
             changedPixels += 1;
@@ -395,20 +437,60 @@ export default function LiveSafetyVisionPage() {
 
       heatmapContext.putImageData(heatmap, 0, 0);
       const area = (changedPixels / (TARGET_WIDTH * TARGET_HEIGHT)) * 100;
+      const frameDeltaArea =
+        (frameChangedPixels / (TARGET_WIDTH * TARGET_HEIGHT)) * 100;
       const proxy = Math.min(10, (area / areaThreshold) * sensitivityMm);
+      previousFrameRef.current = current;
       setChangedArea(area);
       setShiftProxy(proxy);
       setStability(Math.max(0, 100 - area));
 
-      if (area >= areaThreshold) {
-        setAboveThreshold(true);
-        if (!triggeredRef.current) {
-          triggeredRef.current = true;
-          recordAlert(area, proxy, "webcam");
+      const objectIsRemoved = area > 45;
+      const movementDetected = frameDeltaArea >= areaThreshold;
+      setObjectRemoved(objectIsRemoved);
+      setAboveThreshold(
+        objectIsRemoved || area >= areaThreshold || movementDetected,
+      );
+
+      if (!objectIsRemoved) removalLatchedRef.current = false;
+      let triggerReason: "movement" | "removal" | null = null;
+      if (objectIsRemoved && !removalLatchedRef.current) {
+        removalLatchedRef.current = true;
+        triggerReason = "removal";
+        shakeArmedRef.current = false;
+        movementSettledAtRef.current = null;
+      } else if (movementDetected && shakeArmedRef.current) {
+        triggerReason = "movement";
+        shakeArmedRef.current = false;
+        movementSettledAtRef.current = null;
+      }
+
+      if (movementDetected) {
+        movementSettledAtRef.current = null;
+      } else if (!shakeArmedRef.current) {
+        movementSettledAtRef.current ??= time;
+        if (time - movementSettledAtRef.current >= MOVEMENT_SETTLE_MS) {
+          shakeArmedRef.current = true;
+          movementSettledAtRef.current = null;
         }
-      } else if (area < areaThreshold * 0.65) {
-        setAboveThreshold(false);
-        triggeredRef.current = false;
+      }
+
+      if (triggerReason) {
+        const pending = pendingAlarmRef.current;
+        if (!pending || triggerReason === "removal") {
+          pendingAlarmRef.current = { area, proxy, reason: triggerReason };
+        }
+      }
+      const pendingAlarm = pendingAlarmRef.current;
+      if (pendingAlarm && time - lastAlarmAtRef.current >= ALARM_COOLDOWN_MS) {
+        lastAlarmAtRef.current = time;
+        pendingAlarmRef.current = null;
+        recordAlert(
+          pendingAlarm.area,
+          pendingAlarm.proxy,
+          "webcam",
+          pendingAlarm.reason,
+        );
       }
     };
 
@@ -443,9 +525,12 @@ export default function LiveSafetyVisionPage() {
       );
     } else {
       try {
-        const audioContext = new AudioContext();
-        audioContextRef.current = audioContext;
-        await audioContext.resume();
+        let audioContext = audioContextRef.current;
+        if (!audioContext || audioContext.state === "closed") {
+          audioContext = new AudioContext();
+          audioContextRef.current = audioContext;
+        }
+        if (audioContext.state === "suspended") await audioContext.resume();
       } catch (error) {
         setAudioError(
           error instanceof Error
@@ -470,6 +555,12 @@ export default function LiveSafetyVisionPage() {
       referenceImageRef.current = null;
       setNoiseBaseline(null);
       setNoiseCalibrationError(null);
+      previousFrameRef.current = null;
+      shakeArmedRef.current = true;
+      movementSettledAtRef.current = null;
+      removalLatchedRef.current = false;
+      pendingAlarmRef.current = null;
+      lastAlarmAtRef.current = Number.NEGATIVE_INFINITY;
     } catch (error) {
       setCameraError(
         error instanceof Error
@@ -503,8 +594,14 @@ export default function LiveSafetyVisionPage() {
     setStream(null);
     setReferenceLocked(false);
     referenceImageRef.current = null;
-    triggeredRef.current = false;
+    previousFrameRef.current = null;
+    shakeArmedRef.current = true;
+    movementSettledAtRef.current = null;
+    removalLatchedRef.current = false;
+    pendingAlarmRef.current = null;
+    lastAlarmAtRef.current = Number.NEGATIVE_INFINITY;
     setAboveThreshold(false);
+    setObjectRemoved(false);
     setChangedArea(0);
     setShiftProxy(0);
     setStability(100);
@@ -616,6 +713,25 @@ export default function LiveSafetyVisionPage() {
     }, NOISE_CALIBRATION_MS + 100);
   }
 
+  function toggleAlarmMute() {
+    const nextMuted = !alarmMuted;
+    const audioContext = audioContextRef.current;
+    if (nextMuted && audioContext && alarmGainRef.current) {
+      const now = audioContext.currentTime;
+      alarmGainRef.current.gain.cancelScheduledValues(now);
+      alarmGainRef.current.gain.setTargetAtTime(0.0001, now, 0.01);
+    } else if (!nextMuted && audioContext?.state === "suspended") {
+      void audioContext.resume().catch((error: unknown) => {
+        setAudioError(
+          error instanceof Error
+            ? error.message
+            : "The alarm audio could not resume.",
+        );
+      });
+    }
+    setAlarmMuted(nextMuted);
+  }
+
   function lockReference() {
     const video = videoRef.current;
     const canvas = sampleCanvasRef.current;
@@ -659,9 +775,15 @@ export default function LiveSafetyVisionPage() {
           blurredCanvasRef.current ?? document.createElement("canvas");
         blurredCanvasRef.current = blurredCanvas;
         referenceImageRef.current = getImageFeatures(canvas, blurredCanvas);
-        triggeredRef.current = false;
+        previousFrameRef.current = null;
+        shakeArmedRef.current = true;
+        movementSettledAtRef.current = null;
+        removalLatchedRef.current = false;
+        pendingAlarmRef.current = null;
+        lastAlarmAtRef.current = Number.NEGATIVE_INFINITY;
         lastFrameTimeRef.current = 0;
         setAboveThreshold(false);
+        setObjectRemoved(false);
         setChangedArea(0);
         setShiftProxy(0);
         setStability(100);
@@ -729,7 +851,9 @@ export default function LiveSafetyVisionPage() {
           }}
         >
           <AlertTriangle size={20} />
-          VISUAL CHANGE THRESHOLD EXCEEDED — VERIFY THE SCENE IN PERSON
+          {objectRemoved
+            ? "CRITICAL: OBJECT REMOVED / COLLAPSED"
+            : "CRITICAL: STRUCTURAL MICRO-SHIFT"}
         </div>
       )}
 
@@ -859,7 +983,7 @@ export default function LiveSafetyVisionPage() {
                     type="button"
                     aria-pressed={alarmMuted}
                     aria-label={alarmMuted ? "Unmute alarm" : "Mute alarm"}
-                    onClick={() => setAlarmMuted((muted) => !muted)}
+                    onClick={toggleAlarmMute}
                     className="btn-secondary inline-flex min-h-11 items-center gap-2 px-4"
                   >
                     {alarmMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
@@ -1012,11 +1136,13 @@ export default function LiveSafetyVisionPage() {
                   className="mt-1 text-sm font-bold"
                   style={{ color: aboveThreshold ? "#FF6B6B" : "#00E676" }}
                 >
-                  {aboveThreshold
-                    ? "CRITICAL VISUAL SHIFT"
-                    : referenceLocked
-                      ? "STABLE"
-                      : "REFERENCE REQUIRED"}
+                  {objectRemoved
+                    ? "CRITICAL: OBJECT REMOVED / COLLAPSED"
+                    : aboveThreshold
+                      ? "CRITICAL: STRUCTURAL MICRO-SHIFT"
+                      : referenceLocked
+                        ? "STABLE"
+                        : "REFERENCE REQUIRED"}
                 </p>
                 <p className="mt-3 text-label">Changed frame area</p>
                 <p className="mt-1 font-mono text-lg text-primary">
@@ -1081,7 +1207,9 @@ export default function LiveSafetyVisionPage() {
                         </span>
                       </div>
                       <p className="mt-2 text-xs font-medium text-gray-200">
-                        Visual change threshold exceeded
+                        {alert.reason === "removal"
+                          ? "Object removed / collapsed"
+                          : "Structural micro-shift"}
                       </p>
                       <p className="mt-1 font-mono text-[10px] text-gray-500">
                         {alert.changedArea.toFixed(2)}% frame change ·{" "}

@@ -47,6 +47,7 @@ interface ProjectProfile {
   latitude: number;
   longitude: number;
   targetDate: string;
+  baselineBudgetCr: number;
   baseSlippageDays: number;
   dailyBurnCr: number;
   clearanceBaselineDays: number;
@@ -63,14 +64,15 @@ interface ProjectProfile {
 }
 
 interface StressInputs {
-  weatherMultiplier: number;
-  steelDelayDays: number;
+  rainfallIntensity: number;
+  materialLeadTimeDelayDays: number;
   laborAvailability: number;
   equipmentUptime: number;
   additionalClearanceDays: number;
+  scenarioDelayDays: number;
 }
 
-type ScenarioPreset = "baseline" | "monsoon" | "steel" | "custom";
+type ScenarioPreset = "baseline" | "monsoon" | "steel" | "fog" | "custom";
 type DelayDriver = "weather" | "materials" | "workforce" | "clearances";
 
 interface MitigationOption {
@@ -78,18 +80,19 @@ interface MitigationOption {
   title: string;
   driver: DelayDriver;
   daysRecovered: number;
-  implementationCostCr: number;
+  costSavedCr: number;
   rationale: string;
 }
 
 const PROJECTS: ProjectProfile[] = [
   {
     id: "delhi-meerut",
-    name: "Delhi-Meerut Expressway",
-    location: "Delhi NCR",
+    name: "Delhi-Meerut Expressway Pkg-4 (Ghaziabad)",
+    location: "Ghaziabad, Uttar Pradesh",
     latitude: 28.6139,
     longitude: 77.209,
     targetDate: "2027-10-31",
+    baselineBudgetCr: 3500,
     baseSlippageDays: 11,
     dailyBurnCr: 0.42,
     clearanceBaselineDays: 14,
@@ -119,11 +122,12 @@ const PROJECTS: ProjectProfile[] = [
   },
   {
     id: "dwarka",
-    name: "Dwarka Expressway",
-    location: "Delhi NCR",
+    name: "Dwarka Expressway Tunnel & Flyover (Gurugram)",
+    location: "Gurugram, Haryana",
     latitude: 28.4595,
     longitude: 77.0266,
     targetDate: "2027-08-31",
+    baselineBudgetCr: 9100,
     baseSlippageDays: 8,
     dailyBurnCr: 0.36,
     clearanceBaselineDays: 9,
@@ -153,11 +157,12 @@ const PROJECTS: ProjectProfile[] = [
   },
   {
     id: "mumbai-coastal",
-    name: "Mumbai Coastal Road",
+    name: "Mumbai Coastal Road Phase-2 (Mumbai)",
     location: "Mumbai, Maharashtra",
     latitude: 19.076,
     longitude: 72.8777,
     targetDate: "2028-03-31",
+    baselineBudgetCr: 12800,
     baseSlippageDays: 17,
     dailyBurnCr: 0.61,
     clearanceBaselineDays: 18,
@@ -186,14 +191,15 @@ const PROJECTS: ProjectProfile[] = [
     fallbackRain: [12, 19, 8, 2, 28, 13, 16],
   },
   {
-    id: "bengaluru-metro",
-    name: "Bengaluru Metro Phase 3",
-    location: "Bengaluru, Karnataka",
-    latitude: 12.9716,
-    longitude: 77.5946,
-    targetDate: "2028-06-30",
+    id: "chenab-bridge",
+    name: "Chenab Rail Corridor Bridge (Jammu)",
+    location: "Jammu and Kashmir",
+    latitude: 33.15,
+    longitude: 75.03,
+    targetDate: "2027-12-31",
+    baselineBudgetCr: 37000,
     baseSlippageDays: 13,
-    dailyBurnCr: 0.49,
+    dailyBurnCr: 0.72,
     clearanceBaselineDays: 16,
     materials: [
       { name: "Cement", leadTimeDays: 5, bufferDays: 7, requiredBufferDays: 7 },
@@ -217,42 +223,51 @@ const PROJECTS: ProjectProfile[] = [
       { name: "Forest / environmental NOC", status: "PENDING" },
       { name: "Utility shifting — BWSSB / BESCOM", status: "PENDING" },
     ],
-    fallbackRain: [6, 11, 5, 1, 16, 8, 13],
+    fallbackRain: [3, 8, 12, 4, 17, 6, 9],
   },
 ];
 
 const MITIGATIONS: MitigationOption[] = [
   {
-    id: "admixture",
-    title: "Switch to Fast-Curing Admixture Concrete",
+    id: "rapid-hardening",
+    title: "Rapid-Hardening Concrete Mix",
     driver: "materials",
-    daysRecovered: 4,
-    implementationCostCr: 0.8,
+    daysRecovered: 5,
+    costSavedCr: 3.2,
     rationale: "Shortens cure-and-release cycle for concrete pours.",
   },
   {
     id: "secondary-steel",
-    title: "Activate Secondary Steel Vendor in Ghaziabad",
+    title: "Secondary Ghaziabad Steel Vendor",
     driver: "materials",
-    daysRecovered: 5,
-    implementationCostCr: 1.2,
+    daysRecovered: 4,
+    costSavedCr: 2.6,
     rationale: "Adds an alternate supply route for structural steel.",
   },
   {
     id: "night-shift",
-    title: "Add Night-Shift Pre-Cast Assembly",
+    title: "Night-Shift Pre-Cast Assembly",
     driver: "workforce",
-    daysRecovered: 3,
-    implementationCostCr: 0.9,
+    daysRecovered: 6,
+    costSavedCr: 4.1,
     rationale:
       "Adds parallel production capacity during available work windows.",
+  },
+  {
+    id: "dewatering-pumps",
+    title: "High-Capacity Dewatering Pumps",
+    driver: "weather",
+    daysRecovered: 3,
+    costSavedCr: 1.9,
+    rationale:
+      "Reduces water ingress and restores work areas after heavy rain.",
   },
   {
     id: "utility-crew",
     title: "Fast-Track Utility Shifting Parallel Crew",
     driver: "clearances",
     daysRecovered: 6,
-    implementationCostCr: 1.5,
+    costSavedCr: 3.5,
     rationale: "Runs utility relocations and civil handover tasks in parallel.",
   },
 ];
@@ -277,6 +292,19 @@ function getFallbackForecast(project: ProjectProfile): WeatherForecast {
     message:
       "Illustrative fallback values are shown; live forecast data is unavailable.",
   };
+}
+
+function getSiteWorkHaltRisk(day: WeatherDay) {
+  const riskPoints =
+    (day.rainMm >= 20 ? 2 : day.rainMm >= 10 ? 1 : 0) +
+    (day.minVisibilityKm < 1 ? 2 : 0) +
+    (day.fogHours >= 2 ? 1 : 0) +
+    (day.maxWindKmh >= 45 ? 1 : 0) +
+    (day.maxTempC >= 40 ? 1 : 0);
+  if (riskPoints >= 4) return { label: "High", className: "text-red-300" };
+  if (riskPoints >= 2)
+    return { label: "Elevated", className: "text-amber-300" };
+  return { label: "Low", className: "text-emerald-300" };
 }
 
 async function fetchForecast(
@@ -318,7 +346,11 @@ async function fetchForecast(
     time.length < 7 ||
     precipitation_sum.length < 7 ||
     temperature_2m_max.length < 7 ||
-    wind_speed_10m_max.length < 7
+    wind_speed_10m_max.length < 7 ||
+    time.slice(0, 7).some((date) => typeof date !== "string") ||
+    precipitation_sum.slice(0, 7).some((value) => !Number.isFinite(value)) ||
+    temperature_2m_max.slice(0, 7).some((value) => !Number.isFinite(value)) ||
+    wind_speed_10m_max.slice(0, 7).some((value) => !Number.isFinite(value))
   ) {
     throw new Error("Forecast service returned incomplete daily data.");
   }
@@ -432,11 +464,12 @@ export default function DelayPredictionPage() {
   );
   const [weatherLoading, setWeatherLoading] = useState(true);
   const [stress, setStress] = useState<StressInputs>({
-    weatherMultiplier: 1,
-    steelDelayDays: 0,
+    rainfallIntensity: 1,
+    materialLeadTimeDelayDays: 0,
     laborAvailability: PROJECTS[0].skilledLaborAvailability,
     equipmentUptime: PROJECTS[0].craneUptime,
     additionalClearanceDays: 0,
+    scenarioDelayDays: 0,
   });
   const [activePreset, setActivePreset] = useState<ScenarioPreset>("baseline");
   const [selectedMitigations, setSelectedMitigations] = useState<string[]>([]);
@@ -447,27 +480,40 @@ export default function DelayPredictionPage() {
 
   useEffect(() => {
     const controller = new AbortController();
+    let cancelled = false;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 2500);
     setWeatherLoading(true);
     setForecast(getFallbackForecast(project));
 
     void fetchForecast(project, controller.signal)
-      .then((liveForecast) => setForecast(liveForecast))
+      .then((liveForecast) => {
+        if (!cancelled) setForecast(liveForecast);
+      })
       .catch((error: unknown) => {
-        if (error instanceof DOMException && error.name === "AbortError")
-          return;
+        if (cancelled) return;
         setForecast({
           ...getFallbackForecast(project),
-          message:
-            error instanceof Error
+          message: timedOut
+            ? "Open-Meteo did not respond within 2.5 seconds. Illustrative fallback values are shown."
+            : error instanceof Error
               ? `${error.message} Illustrative fallback values are shown.`
               : "Live forecast unavailable. Illustrative fallback values are shown.",
         });
       })
       .finally(() => {
-        if (!controller.signal.aborted) setWeatherLoading(false);
+        window.clearTimeout(timeoutId);
+        if (!cancelled) setWeatherLoading(false);
       });
 
-    return () => controller.abort();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    };
   }, [project]);
 
   const weatherMetrics = useMemo(() => {
@@ -481,8 +527,10 @@ export default function DelayPredictionPage() {
     const weatherDays = Math.min(
       45,
       Math.round(
-        (rainDays * 1.5 + heatDays + highWindDays * 0.75 + fogHours * 0.4) *
-          stress.weatherMultiplier,
+        rainDays * 1.5 * stress.rainfallIntensity +
+          heatDays +
+          highWindDays * 0.75 +
+          fogHours * 0.4,
       ),
     );
     return {
@@ -493,20 +541,18 @@ export default function DelayPredictionPage() {
       fogHours,
       weatherDays,
     };
-  }, [forecast, stress.weatherMultiplier]);
+  }, [forecast, stress.rainfallIntensity]);
 
   const materialMetrics = useMemo(() => {
     const materialShortfallDays = project.materials.reduce((sum, material) => {
-      const buffer =
-        material.bufferDays -
-        (material.name === "Structural steel" ? stress.steelDelayDays : 0);
-      return sum + Math.max(0, material.requiredBufferDays - buffer);
+      return (
+        sum + Math.max(0, material.requiredBufferDays - material.bufferDays)
+      );
     }, 0);
-    const delayDays = Math.ceil(
-      materialShortfallDays * 0.6 + stress.steelDelayDays * 0.7,
-    );
+    const delayDays =
+      Math.ceil(materialShortfallDays * 0.6) + stress.materialLeadTimeDelayDays;
     return { materialShortfallDays, delayDays };
-  }, [project, stress.steelDelayDays]);
+  }, [project, stress.materialLeadTimeDelayDays]);
 
   const workforceDays = Math.round(
     Math.max(0, 85 - stress.laborAvailability) * 0.25 +
@@ -514,15 +560,38 @@ export default function DelayPredictionPage() {
   );
   const clearanceDays =
     project.clearanceBaselineDays + stress.additionalClearanceDays;
+  const presetDriver: DelayDriver | null =
+    activePreset === "monsoon"
+      ? "weather"
+      : activePreset === "fog"
+        ? "clearances"
+        : null;
   const driverDays: Record<DelayDriver, number> = {
-    weather: weatherMetrics.weatherDays,
-    materials: materialMetrics.delayDays,
+    weather:
+      weatherMetrics.weatherDays +
+      (presetDriver === "weather" ? stress.scenarioDelayDays : 0),
+    materials:
+      materialMetrics.delayDays +
+      (activePreset === "steel" ? stress.scenarioDelayDays : 0),
     workforce: workforceDays,
-    clearances: clearanceDays,
+    clearances:
+      clearanceDays +
+      (presetDriver === "clearances" ? stress.scenarioDelayDays : 0),
   };
   const totalSlippageDays =
     project.baseSlippageDays +
     Object.values(driverDays).reduce((a, b) => a + b, 0);
+  const phaseSlippage = [
+    { label: "Baseline schedule exposure", days: project.baseSlippageDays },
+    { label: "Weather & site access", days: driverDays.weather },
+    { label: "Materials & delivery", days: driverDays.materials },
+    { label: "Workforce & equipment", days: driverDays.workforce },
+    { label: "Clearances & holds", days: driverDays.clearances },
+  ];
+  const maxPhaseSlippage = Math.max(
+    1,
+    ...phaseSlippage.map((phase) => phase.days),
+  );
   const selectedOptions = MITIGATIONS.filter((option) =>
     selectedMitigations.includes(option.id),
   );
@@ -532,14 +601,16 @@ export default function DelayPredictionPage() {
   );
   const daysRecovered = Math.min(totalSlippageDays, grossDaysRecovered);
   const revisedSlippageDays = Math.max(0, totalSlippageDays - daysRecovered);
-  const grossCostSavedCr = daysRecovered * project.dailyBurnCr;
-  const implementationCostCr = selectedOptions.reduce(
-    (sum, option) => sum + option.implementationCostCr,
+  const selectedCostSavedCr = selectedOptions.reduce(
+    (sum, option) => sum + option.costSavedCr,
     0,
   );
-  const netCostSavedCr = Math.max(0, grossCostSavedCr - implementationCostCr);
+  const netCostSavedCr =
+    grossDaysRecovered > 0
+      ? selectedCostSavedCr * (daysRecovered / grossDaysRecovered)
+      : 0;
   const estimatedOverrunCr = totalSlippageDays * project.dailyBurnCr;
-  const revisedOverrunCr = revisedSlippageDays * project.dailyBurnCr;
+  const revisedOverrunCr = Math.max(0, estimatedOverrunCr - netCostSavedCr);
 
   const driverScores: Record<DelayDriver, number> = {
     weather: Math.min(
@@ -575,7 +646,7 @@ export default function DelayPredictionPage() {
       week: 3,
       phase: "Steel package erection",
       driver: "materials" as const,
-      detail: `Steel buffer ${Math.max(0, project.materials[1].bufferDays - stress.steelDelayDays)} days · ${stress.steelDelayDays} stress-delay days`,
+      detail: `Steel buffer ${Math.max(0, project.materials[1].bufferDays - stress.materialLeadTimeDelayDays)} days · ${stress.materialLeadTimeDelayDays} stress-delay days`,
     },
     {
       week: 4,
@@ -606,37 +677,24 @@ export default function DelayPredictionPage() {
   function applyPreset(preset: ScenarioPreset) {
     setActivePreset(preset);
     setPlanApplied(false);
-    if (preset === "baseline") {
-      setStress({
-        weatherMultiplier: 1,
-        steelDelayDays: 0,
-        laborAvailability: project.skilledLaborAvailability,
-        equipmentUptime: project.craneUptime,
-        additionalClearanceDays: 0,
-      });
-    } else if (preset === "monsoon") {
-      setStress({
-        weatherMultiplier: 2.2,
-        steelDelayDays: 0,
-        laborAvailability: Math.max(45, project.skilledLaborAvailability - 8),
-        equipmentUptime: Math.max(45, project.craneUptime - 10),
-        additionalClearanceDays: 2,
-      });
-    } else {
-      setStress({
-        weatherMultiplier: 1,
-        steelDelayDays: 21,
-        laborAvailability: project.skilledLaborAvailability,
-        equipmentUptime: project.craneUptime,
-        additionalClearanceDays: 0,
-      });
-    }
+    setStress({
+      rainfallIntensity: 1,
+      materialLeadTimeDelayDays: preset === "steel" ? 14 : 0,
+      laborAvailability: project.skilledLaborAvailability,
+      equipmentUptime: project.craneUptime,
+      additionalClearanceDays: 0,
+      scenarioDelayDays: preset === "monsoon" ? 18 : preset === "fog" ? 21 : 0,
+    });
   }
 
   function updateStress(key: keyof StressInputs, value: number) {
     setActivePreset("custom");
     setPlanApplied(false);
-    setStress((current) => ({ ...current, [key]: value }));
+    setStress((current) => ({
+      ...current,
+      [key]: value,
+      scenarioDelayDays: 0,
+    }));
   }
 
   function selectProject(id: string) {
@@ -644,11 +702,12 @@ export default function DelayPredictionPage() {
     if (!nextProject) return;
     setSelectedProjectId(id);
     setStress({
-      weatherMultiplier: 1,
-      steelDelayDays: 0,
+      rainfallIntensity: 1,
+      materialLeadTimeDelayDays: 0,
       laborAvailability: nextProject.skilledLaborAvailability,
       equipmentUptime: nextProject.craneUptime,
       additionalClearanceDays: 0,
+      scenarioDelayDays: 0,
     });
     setActivePreset("baseline");
     setSelectedMitigations([]);
@@ -717,19 +776,28 @@ export default function DelayPredictionPage() {
               day: "2-digit",
               month: "short",
               year: "numeric",
-            })}
+            })}{" "}
+            · illustrative budget ₹
+            {project.baselineBudgetCr.toLocaleString("en-IN")} Cr
           </span>
         </div>
       </header>
 
       <section
-        className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"
+        className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5"
         data-ocid="delay_prediction.summary_cards"
       >
         <MetricCard
-          label="Total Schedule Slippage"
+          label="Illustrative Project Budget"
+          value={`₹${project.baselineBudgetCr.toLocaleString("en-IN")} Cr`}
+          detail="Portfolio planning baseline"
+          tone="primary"
+          icon={Landmark}
+        />
+        <MetricCard
+          label="Predicted Delay (Days)"
           value={`${totalSlippageDays} days`}
-          detail={`${daysRecovered} days recovered in selected plan`}
+          detail={`${daysRecovered} days recovered by selected mitigations`}
           tone={totalSlippageDays > 30 ? "critical" : "warning"}
           icon={CalendarDays}
         />
@@ -754,7 +822,7 @@ export default function DelayPredictionPage() {
         <MetricCard
           label="Selected Plan · Cost Saved"
           value={`₹${netCostSavedCr.toFixed(1)} Cr`}
-          detail={`${daysRecovered} days recovered · ₹${implementationCostCr.toFixed(1)} Cr plan cost`}
+          detail={`${daysRecovered} days recovered across selected mitigations`}
           tone="success"
           icon={ArrowDownRight}
         />
@@ -822,66 +890,68 @@ export default function DelayPredictionPage() {
                 value={`${weatherMetrics.fogHours} hrs <1 km`}
               />
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[520px] text-left text-xs">
-                <thead className="text-label">
-                  <tr>
-                    <th className="px-2 py-2">Day</th>
-                    <th className="px-2 py-2">Rain</th>
-                    <th className="px-2 py-2">Max temp</th>
-                    <th className="px-2 py-2">Max wind</th>
-                    <th className="px-2 py-2">Min visibility</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {forecast.days.map((day) => (
-                    <tr
-                      key={day.date}
-                      className="border-t border-border/40 text-gray-300"
-                    >
-                      <td className="px-2 py-2 font-medium">
-                        {formatDate(day.date)}
-                      </td>
-                      <td
-                        className={
-                          day.rainMm >= 10
-                            ? "px-2 py-2 text-amber-300"
-                            : "px-2 py-2"
-                        }
-                      >
-                        {day.rainMm.toFixed(1)} mm
-                      </td>
-                      <td
-                        className={
-                          day.maxTempC >= 38
-                            ? "px-2 py-2 text-red-300"
-                            : "px-2 py-2"
-                        }
-                      >
-                        {day.maxTempC.toFixed(1)}°C
-                      </td>
-                      <td
-                        className={
-                          day.maxWindKmh >= 35
-                            ? "px-2 py-2 text-amber-300"
-                            : "px-2 py-2"
-                        }
-                      >
-                        {day.maxWindKmh.toFixed(0)} km/h
-                      </td>
-                      <td
-                        className={
-                          day.minVisibilityKm < 1
-                            ? "px-2 py-2 text-amber-300"
-                            : "px-2 py-2"
-                        }
-                      >
-                        {day.minVisibilityKm.toFixed(1)} km
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-2 2xl:grid-cols-4">
+              {forecast.days.map((day) => {
+                const haltRisk = getSiteWorkHaltRisk(day);
+                return (
+                  <article
+                    key={day.date}
+                    className="rounded-md border border-border/50 bg-black/20 p-3"
+                  >
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                      {formatDate(day.date, {
+                        weekday: "short",
+                        day: "2-digit",
+                        month: "short",
+                      })}
+                    </p>
+                    <p className="mt-2 font-mono text-lg font-semibold text-white">
+                      {day.maxTempC.toFixed(1)}°C
+                      <span className="ml-1 text-[10px] font-normal text-gray-500">
+                        max
+                      </span>
+                    </p>
+                    <div className="mt-2 space-y-1.5 text-[10px] text-gray-400">
+                      <p className="flex justify-between gap-2">
+                        <span>Rainfall</span>
+                        <span
+                          className={
+                            day.rainMm >= 10
+                              ? "text-amber-300"
+                              : "text-gray-200"
+                          }
+                        >
+                          {day.rainMm.toFixed(1)} mm
+                        </span>
+                      </p>
+                      <p className="flex justify-between gap-2">
+                        <span>Wind</span>
+                        <span className="text-gray-200">
+                          {day.maxWindKmh.toFixed(0)} km/h
+                        </span>
+                      </p>
+                      <p className="flex justify-between gap-2">
+                        <span>Fog / visibility</span>
+                        <span
+                          className={
+                            day.minVisibilityKm < 1
+                              ? "text-amber-300"
+                              : "text-gray-200"
+                          }
+                        >
+                          {day.fogHours} h · {day.minVisibilityKm.toFixed(1)} km
+                        </span>
+                      </p>
+                      <p className="flex justify-between gap-2 border-t border-border/40 pt-1.5">
+                        <span>Work-halt risk</span>
+                        <span className={`font-semibold ${haltRisk.className}`}>
+                          {haltRisk.label}
+                        </span>
+                      </p>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           </Panel>
 
@@ -895,7 +965,7 @@ export default function DelayPredictionPage() {
                 {project.materials.map((material) => {
                   const stressDelay =
                     material.name === "Structural steel"
-                      ? stress.steelDelayDays
+                      ? stress.materialLeadTimeDelayDays
                       : 0;
                   const bufferDays = Math.max(
                     0,
@@ -989,7 +1059,7 @@ export default function DelayPredictionPage() {
             title="What-If Stress Simulator"
             detail="Scenario controls"
           >
-            <div className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-3 xl:grid-cols-1 2xl:grid-cols-3">
+            <div className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-2 2xl:grid-cols-4">
               <PresetButton
                 active={activePreset === "baseline"}
                 onClick={() => applyPreset("baseline")}
@@ -1000,32 +1070,40 @@ export default function DelayPredictionPage() {
                 active={activePreset === "monsoon"}
                 onClick={() => applyPreset("monsoon")}
               >
-                Heavy Monsoon Spell
+                Heavy Monsoon Spell (+18 Days)
               </PresetButton>
               <PresetButton
                 active={activePreset === "steel"}
                 onClick={() => applyPreset("steel")}
               >
-                Steel Supply Delay
+                Steel &amp; Bitumen Crunch (+14 Days)
+              </PresetButton>
+              <PresetButton
+                active={activePreset === "fog"}
+                onClick={() => applyPreset("fog")}
+              >
+                NCR Dense Fog &amp; Clearance Hold (+21 Days)
               </PresetButton>
             </div>
             <div className="space-y-4">
               <RangeControl
-                label="Weather exposure multiplier"
-                value={stress.weatherMultiplier}
+                label="Rainfall intensity"
+                value={stress.rainfallIntensity}
                 min={0.5}
                 max={2.5}
                 step={0.1}
                 unit="×"
-                onChange={(value) => updateStress("weatherMultiplier", value)}
+                onChange={(value) => updateStress("rainfallIntensity", value)}
               />
               <RangeControl
-                label="Additional steel arrival delay"
-                value={stress.steelDelayDays}
+                label="Material lead-time delay"
+                value={stress.materialLeadTimeDelayDays}
                 min={0}
                 max={30}
                 unit=" days"
-                onChange={(value) => updateStress("steelDelayDays", value)}
+                onChange={(value) =>
+                  updateStress("materialLeadTimeDelayDays", value)
+                }
               />
               <RangeControl
                 label="Skilled labor availability"
@@ -1086,6 +1164,33 @@ export default function DelayPredictionPage() {
           </Panel>
         </aside>
       </section>
+
+      <Panel
+        icon={CalendarDays}
+        title="Phase Slippage Breakdown"
+        detail={`Modeled delay by execution phase · ${totalSlippageDays} days total`}
+      >
+        <div className="space-y-3">
+          {phaseSlippage.map((phase) => (
+            <div key={phase.label}>
+              <div className="mb-1 flex justify-between gap-3 text-xs">
+                <span className="text-gray-300">{phase.label}</span>
+                <span className="font-mono text-gray-200">
+                  {phase.days} days
+                </span>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-cyan-700 to-cyan-300 transition-[width]"
+                  style={{
+                    width: `${(phase.days / maxPhaseSlippage) * 100}%`,
+                  }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      </Panel>
 
       <Panel
         icon={CalendarDays}
@@ -1183,8 +1288,8 @@ export default function DelayPredictionPage() {
                     {option.rationale}
                   </span>
                   <span className="mt-1 block text-[10px] text-gray-500">
-                    Driver: {option.driver} · estimated implementation ₹
-                    {option.implementationCostCr.toFixed(1)} Cr
+                    Driver: {option.driver} · saves ₹
+                    {option.costSavedCr.toFixed(1)} Cr
                   </span>
                 </span>
               </div>
@@ -1197,6 +1302,12 @@ export default function DelayPredictionPage() {
               <p className="text-label">Days recovered</p>
               <p className="mt-1 font-mono text-lg font-semibold text-emerald-300">
                 {daysRecovered}
+              </p>
+            </div>
+            <div>
+              <p className="text-label">Net delay remaining</p>
+              <p className="mt-1 font-mono text-lg font-semibold text-amber-300">
+                {revisedSlippageDays} days
               </p>
             </div>
             <div>
@@ -1220,7 +1331,7 @@ export default function DelayPredictionPage() {
             data-ocid="delay_prediction.apply_plan"
           >
             <Check size={15} />
-            {planApplied ? "Plan Applied to Scenario" : "Apply Selected Plan"}
+            {planApplied ? "Mitigation Plan Applied" : "Apply Mitigation Plan"}
           </button>
         </div>
         <p className="mt-3 text-[10px] text-gray-500">
